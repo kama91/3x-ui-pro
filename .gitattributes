@@ -1,0 +1,3 @@
+/x-ui-update.sh text eol=lf
+/x-ui-clash.sh text eol=lf
+/x-ui-tgproxy.sh text eol=lf
