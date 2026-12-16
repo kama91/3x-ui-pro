@@ -7,7 +7,8 @@
 set -Eeuo pipefail
 
 BACKUP_STORE="/var/backups/x-ui"
-PACKAGES="nginx-full certbot python3 sqlite3 curl wget jq ufw mtr-tiny"
+PACKAGES="nginx-full libnginx-mod-stream certbot cron util-linux python3 sqlite3 curl wget jq ufw mtr-tiny"
+staging=
 
 # ── paths to back up ──────────────────────────────────────────────────────────
 BACKUP_PATHS=(
@@ -16,6 +17,14 @@ BACKUP_PATHS=(
     /usr/local/x-ui
     /usr/bin/x-ui
     /usr/local/lib/3x-ui-pro
+    /etc/systemd/system/x-ui.service
+    /etc/systemd/system/x-ui.service.d/10-xui-sandbox.conf
+    /etc/systemd/system/x-ui.service.d/30-xui-watchdog.conf
+    /etc/systemd/system/x-ui-watchdog.service
+    /etc/systemd/system/x-ui-watchdog.timer
+    /var/backups/3x-ui-pro-watchdog
+    /etc/systemd/system/mtr-backend.service
+    /etc/sysctl.d/90-3x-ui-pro.conf
     /etc/letsencrypt
     /root/cert
     /var/www/html
@@ -24,7 +33,6 @@ BACKUP_PATHS=(
     /etc/ufw/user.rules
     /etc/ufw/user6.rules
 )
-SYSTEMD_UNITS=(x-ui.service mtr-backend.service)
 
 # ── colours ───────────────────────────────────────────────────────────────────
 red()   { printf '\033[31m%s\033[0m\n' "$*"; }
@@ -32,7 +40,7 @@ green() { printf '\033[32m%s\033[0m\n' "$*"; }
 blue()  { printf '\033[34m%s\033[0m\n' "$*"; }
 die()   { red "ERROR: $*" >&2; exit 1; }
 
-require_root() { [[ $EUID -eq 0 ]] || die "Run as root (sudo $0 $*)"; }
+require_root() { [[ $EUID -eq 0 ]] || die "Run as root (sudo $0)"; }
 
 # free space in KB on the filesystem containing $1
 avail_kb() { df -Pk "$1" | awk 'NR==2 {print $4}'; }
@@ -49,14 +57,21 @@ make_staging() {
 cmd_backup() {
     require_root
 
-    local ts name staging dest
+    local ts name dest path
+    local -a paths=()
     ts=$(date +%Y%m%d-%H%M%S)
     name="x-ui-backup-${ts}"
 
     # estimate size and verify free space before touching anything:
     # staging holds an uncompressed copy, the archive lands next to it
     local est_kb need_kb have_kb
-    est_kb=$(du -skc "${BACKUP_PATHS[@]}" 2>/dev/null | awk 'END {print $1}')
+    # New installs use /etc/letsencrypt/live directly. Older ones may
+    # have /root/cert links and no systemd sandbox override.
+    for path in "${BACKUP_PATHS[@]}"; do
+        [[ -e "$path" ]] && paths+=("$path")
+    done
+    (( ${#paths[@]} )) || die "No installation files found."
+    est_kb=$(du -skc "${paths[@]}" | awk 'END {print $1}')
     need_kb=$(( est_kb * 2 + 102400 ))   # copy + archive + 100 MB margin
     mkdir -p "${BACKUP_STORE}"
     have_kb=$(avail_kb "${BACKUP_STORE}")
@@ -73,18 +88,10 @@ cmd_backup() {
     # ── collect filesystem paths ───────────────────────────────────────────
     blue "==> Collecting files..."
     local files_root="${staging}/files"
-    for path in "${BACKUP_PATHS[@]}"; do
-        [[ -e "${path}" ]] || continue
+    for path in "${paths[@]}"; do
         local dst="${files_root}${path}"
         mkdir -p "$(dirname "${dst}")"
         cp -a "${path}" "${dst}"
-    done
-
-    # systemd units
-    mkdir -p "${files_root}/etc/systemd/system"
-    for unit in "${SYSTEMD_UNITS[@]}"; do
-        [[ -f "/etc/systemd/system/${unit}" ]] && \
-            cp "/etc/systemd/system/${unit}" "${files_root}/etc/systemd/system/"
     done
 
     # ── crontab ───────────────────────────────────────────────────────────
@@ -96,7 +103,7 @@ cmd_backup() {
 
     # ── metadata ──────────────────────────────────────────────────────────
     local xui_ver
-    xui_ver=$(x-ui version 2>/dev/null | grep -oP '\d+\.\d+\.\d+' | head -1 || echo "unknown")
+    xui_ver=$(/usr/local/x-ui/x-ui -v 2>/dev/null | grep -oP '\d+\.\d+\.\d+' | head -1 || echo "unknown")
     cat > "${staging}/meta.json" <<JSON
 {
   "created":   "${ts}",
@@ -112,7 +119,7 @@ JSON
 
     # ── compress ──────────────────────────────────────────────────────────
     blue "==> Compressing..."
-    tar -czf "${dest}" -C "${staging}" .
+    (umask 077; tar --sparse -czf "${dest}" -C "${staging}" .)
 
     local size
     size=$(du -sh "${dest}" | cut -f1)
@@ -135,7 +142,6 @@ cmd_restore() {
     (( have_kb >= unpacked_kb * 2 + 102400 )) || \
         die "Not enough free space in ${BACKUP_STORE}: need ~$(( (unpacked_kb * 2 + 102400) / 1024 )) MB, have $(( have_kb / 1024 )) MB"
 
-    local staging
     staging=$(make_staging restore)
     trap 'rm -rf "${staging}"' EXIT
 
@@ -162,14 +168,24 @@ cmd_restore() {
 
     # ── restore files ─────────────────────────────────────────────────────
     blue "==> Restoring files..."
-    if [[ -d "${staging}/files" ]]; then
-        cp -a "${staging}/files/." /
+    # Copy only the archived paths, preserving their owners and modes.
+    # Staging parents must not change /, /root or /etc on the new server.
+    local path src
+    for path in "${BACKUP_PATHS[@]}"; do
+        src="${staging}/files${path}"
+        [[ -e "$src" || -L "$src" ]] || continue
+        mkdir -p -- "${path%/*}"
+        cp -aT -- "$src" "$path"
+    done
+    # A fresh nginx package enables an extra site absent from our layout.
+    local sites="${staging}/files/etc/nginx/sites-enabled"
+    if [[ -d "$sites" && ! -e "$sites/default" && ! -L "$sites/default" &&
+          -L /etc/nginx/sites-enabled/default &&
+          /etc/nginx/sites-enabled/default -ef /etc/nginx/sites-available/default ]]; then
+        unlink /etc/nginx/sites-enabled/default
     fi
 
     # ── permissions ───────────────────────────────────────────────────────
-    chown -R www-data:www-data /var/www/html        2>/dev/null || true
-    chown -R www-data:www-data /var/www/diagnostics 2>/dev/null || true
-    chown -R www-data:www-data /var/www/subpage     2>/dev/null || true
     [[ -f /usr/local/x-ui/x-ui ]] && chmod +x /usr/local/x-ui/x-ui
     [[ -f /usr/bin/x-ui ]]        && chmod +x /usr/bin/x-ui
     find /usr/local/lib/3x-ui-pro -name "*.py" -exec chmod +x {} \; 2>/dev/null || true
@@ -196,11 +212,13 @@ cmd_restore() {
     fi
 
     # ── recreate mtr-backend system user if missing ───────────────────────
+    getent group mtr-backend >/dev/null || groupadd --system mtr-backend
     id mtr-backend &>/dev/null || \
-        useradd --system --no-create-home --shell /usr/sbin/nologin mtr-backend
+        useradd --system --gid mtr-backend --no-create-home --shell /usr/sbin/nologin mtr-backend
 
-    # grant mtr net_raw capability
-    if command -v setcap &>/dev/null && command -v mtr &>/dev/null; then
+    # Only legacy units without a service-level capability need this fallback.
+    if ! grep -Eq '^AmbientCapabilities=.*CAP_NET_RAW' /etc/systemd/system/mtr-backend.service &&
+       command -v setcap &>/dev/null && command -v mtr &>/dev/null; then
         setcap cap_net_raw+ep "$(command -v mtr)" 2>/dev/null || true
     fi
 
@@ -234,12 +252,25 @@ cmd_restore() {
         cp -a "${staging}/cron.d/." /etc/cron.d/
         green "    /etc/cron.d restored"
     fi
+    systemctl enable --now cron
 
     # ── UFW ───────────────────────────────────────────────────────────────
     blue "==> Restoring UFW..."
     # user.rules were already copied by file restore; just (re-)enable
     ufw --force enable 2>/dev/null || true
     green "    UFW enabled"
+
+    # Restore the timer only for a complete watchdog archive. Older installs
+    # use the panel's own monitor, activated by the restored service override.
+    local archived="${staging}/files" legacy=/etc/systemd/system/x-ui.service.d/30-xui-watchdog.conf
+    if [[ -f "$archived/etc/systemd/system/x-ui-watchdog.timer" &&
+          -f "$archived/etc/systemd/system/x-ui-watchdog.service" &&
+          -f "$archived/usr/local/lib/3x-ui-pro/x-ui-watchdog.sh" &&
+          -f "$archived/var/backups/3x-ui-pro-watchdog/current" &&
+          ! -e "$archived$legacy" && ! -e "$legacy" && ! -L "$legacy" ]]; then
+        systemctl enable --now x-ui-watchdog.timer
+        green "    Xray watchdog timer enabled"
+    fi
 
     echo
     green "==> Restore complete."
@@ -286,11 +317,15 @@ What is backed up:
   /etc/x-ui                       panel DB + config
   /usr/local/x-ui                 panel binary + xray core
   /usr/bin/x-ui                   x-ui management CLI
-  /usr/local/lib/3x-ui-pro        mtr-backend script
-  /etc/letsencrypt                SSL certificates
-  /root/cert                      panel cert symlinks
+  /usr/local/lib/3x-ui-pro        MTR backend and optional watchdog runner
+  /etc/letsencrypt                SSL certificates and renewal hooks
+  /root/cert                      legacy panel cert symlinks, if present
   /var/www/{html,diagnostics,subpage}  web content
   /etc/systemd/system/{x-ui,mtr-backend}.service
+  /etc/systemd/system/x-ui.service.d/10-xui-sandbox.conf (if present)
+  /etc/systemd/system/x-ui.service.d/30-xui-watchdog.conf (legacy, if present)
+  /etc/systemd/system/x-ui-watchdog.{service,timer} (if present)
+  /var/backups/3x-ui-pro-watchdog  monitor state, if present
   /etc/ufw/user*.rules            firewall rules
   root crontab + /etc/cron.d/
 EOF

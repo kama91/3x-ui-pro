@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Add one panel-managed MTProto inbound to a standard 3x-ui-pro installation.
+# Manage multiple clients on one panel-managed MTProto inbound.
 # All panel writes go through the local HTTPS API. SQLite is read-only.
 set +x
 set -Eeuo pipefail
@@ -13,22 +13,30 @@ readonly db=/etc/x-ui/x-ui.db app=/usr/local/x-ui/x-ui
 readonly stream=/etc/nginx/stream-enabled/stream.conf main=/etc/nginx/nginx.conf
 readonly vault=/var/backups/3x-ui-pro-tgproxy
 mode=${1:---check}
-work= tmp= snapshot= domain= reality= sni= webport= base= mtg= token=
-port= fallback= email= remark= digest= iid= cid= armed=0
+work='' tmp='' snapshot='' domain='' reality='' sni='' webport='' base='' mtg='' token=''
+port='' fallback='' email='' remark='' digest='' iid='' cid='' armed=0 adding=0
 
 log() { printf '%s\n' "$*" >&2; }
 fail() { log "ERROR: $*"; exit 1; }
 usage() {
     cat <<'HELP'
-sudo bash x-ui-tgproxy.sh [--check | --apply | --show-link | --rollback]
+sudo bash x-ui-tgproxy.sh [--check | --apply | --rollback]
+sudo bash x-ui-tgproxy.sh --add-client NAME
+sudo bash x-ui-tgproxy.sh --list-clients
+sudo bash x-ui-tgproxy.sh --show-link [ID]
 
 --check      Inspect 3x-ui v3.12.0, MTG and nginx. Test the proposed stream
              configuration, or check an existing installation. Default.
 --apply      Back up the database and nginx stream, add a dedicated client,
              inbound and public host via the panel API, then reload nginx.
---show-link  Print the private Telegram links for the original client.
---rollback   Restore the stream and remove only the unchanged managed records.
-             Never restore the whole database over newer user data.
+--add-client NAME  Add one client to the installed inbound. Use a unique name
+             (1-63 letters, digits, dots, underscores or hyphens, starting
+             with a letter or digit). Manage clients in the panel afterwards.
+--list-clients     List attached client IDs, names and enabled states.
+--show-link [ID]   Print both private links for one enabled client. Omitting
+             the numeric ID selects the original client.
+--rollback   Restore the stream and remove only the unchanged original records.
+             Detach additional clients in the panel first.
 
 For changes, enter an admin API token at the hidden terminal prompt.
 Do not pass credentials as arguments. Do not edit the panel during a change.
@@ -73,7 +81,7 @@ layout() {
     for f in "$app" "$db" "$main" "$stream"; do regular "$f"; done
     version=$("$app" -v 2>/dev/null) || fail 'Cannot determine the panel version.'
     [[ $version =~ ^(x-ui[[:space:]]+)?v?3\.12\.0$ ]] ||
-        fail 'Expected official 3x-ui v3.12.0. Use x-ui-update.sh first on an older installation.'
+        fail 'Expected official 3x-ui v3.12.0. Use x-ui-migrate.sh first on an older installation.'
     pid=$(systemctl show -p MainPID --value x-ui)
     [[ $pid =~ ^[1-9][0-9]*$ && $(readlink "/proc/$pid/exe") == "$app" ]] ||
         fail 'Expected the standard running x-ui service.'
@@ -116,9 +124,10 @@ SQL
     reality=$(sql "SELECT lower(json_extract(stream_settings,'$.realitySettings.serverNames[0]'))
         FROM inbounds WHERE protocol='vless' AND port=8443 AND node_id IS NULL
         AND json_array_length(stream_settings,'$.realitySettings.serverNames')=1;")
-    valid_name "$domain" && valid_name "$reality" && [[ $domain != "$reality" ]] &&
-        jq -e --arg d "$domain" '(.webDomain // "" | ascii_downcase) | . == "" or . == $d' "$work/layout" >/dev/null ||
+    if ! valid_name "$domain" || ! valid_name "$reality" || [[ $domain == "$reality" ]] ||
+        ! jq -e --arg d "$domain" '(.webDomain // "" | ascii_downcase) | . == "" or . == $d' "$work/layout" >/dev/null; then
         fail 'Cannot identify the two standard domains.'
+    fi
     sni="tg.$domain"
     if [[ $sni == "$reality" ]]; then sni="mtproto.$domain"; fi
     valid_name "$sni" || fail 'The generated SNI name is too long.'
@@ -135,12 +144,13 @@ api() {
     local endpoint=$1 body=${2:-}
     local -a args=()
     if [[ -n $body ]]; then args=(--header 'Content-Type: application/json' --data-binary "@$body"); fi
-    printf 'url = "https://%s:%s/%s/panel/api/%s"\nheader = "Authorization: Bearer %s"\n' \
+    if ! printf 'url = "https://%s:%s/%s/panel/api/%s"\nheader = "Authorization: Bearer %s"\n' \
         "$domain" "$webport" "$base" "$endpoint" "$token" |
         curl -q --silent --fail --noproxy '*' --connect-timeout 4 --max-time 40 \
-            --resolve "$domain:$webport:127.0.0.1" --header "Host: $domain" "${args[@]}" --config - >"$work/response" &&
-        jq -e '.success == true' "$work/response" >/dev/null 2>&1 ||
+            --resolve "$domain:$webport:127.0.0.1" --header "Host: $domain" "${args[@]}" --config - >"$work/response" ||
+        ! jq -e '.success == true' "$work/response" >/dev/null 2>&1; then
         fail "Panel API request failed (protocol, admin scope or panel error): ${endpoint%%/*}."
+    fi
 }
 
 authenticate() {
@@ -177,7 +187,7 @@ render_stream() {
         3490f8eae43abe273b76ba9f066e68a3cd5be6403291a6eac825cd3bbc7e1b57) ;;
         9a91900c490498ee2fcb3edabfe300125cef58440fcdfce2f96ba5313f96b233|\
         4d1d8b8641a85c738ae827d5230fe78dcc73524666d3e2762cf435e7aa5af8cc)
-            log 'Legacy SNI routing detected. Consider the panel updater before enabling MTProto.' ;;
+            log 'Legacy SNI routing detected. Consider running x-ui-migrate.sh before enabling MTProto.' ;;
         *) fail 'Unknown nginx stream layout. No existing routes will be overwritten.' ;;
     esac
     awk -v sni="$sni" -v port="$port" -v drop="$fallback" '
@@ -208,17 +218,29 @@ port_free() {
     [[ -z $sockets ]]
 }
 
-# Confirm the exact address and executable, not just an open TCP port.
+mtg_clients_match() {
+    # A grep pattern file would succeed on just one matching client.
+    awk '/^\[/ { active=($0=="[secrets]"); next } active && NF { print }' "$1" |
+        sort | cmp -s - "$work/active"
+}
+
+# Confirm the exact address, executable and enabled client set.
 mtg_ready() {
     local sockets pid toml="/usr/local/x-ui/bin/mtproto/mtg-$iid.toml"
+    # 3x-ui stops MTG when there are no enabled clients.
+    [[ -f $work/active ]] || return 1
+    if [[ ! -s $work/active ]]; then
+        port_free "$port"
+        return
+    fi
     sockets=$(listeners "$port") || return 1
     [[ $sockets != *$'\n'* && $sockets == *" 127.0.0.1:$port "* && $sockets =~ pid=([1-9][0-9]*), ]] || return 1
     pid=${BASH_REMATCH[1]}
     [[ $(readlink "/proc/$pid/exe") == "$mtg" && -f $toml && ! -L $toml ]] || return 1
     grep -Fxq 'proxy-protocol-listener = true' "$toml" &&
         grep -Fxq "bind-to = \"127.0.0.1:$port\"" "$toml" &&
-        grep -Fxq 'host = "127.0.0.1"' "$toml" && grep -Fxq "port = $fallback" "$toml" &&
-        grep -Fxq -f "$work/secret-line" "$toml"
+        grep -Fxq 'host = "127.0.0.1"' "$toml" && grep -Fxq "port = $fallback" "$toml" || return 1
+    mtg_clients_match "$toml"
 }
 
 nginx_ready() {
@@ -254,7 +276,7 @@ plan() {
     occupied=$(sql "SELECT port FROM inbounds WHERE node_id IS NULL UNION SELECT value FROM settings WHERE key IN ('webPort','subPort');")
     for ((p=10443; p<10543; p+=2)); do
         if grep -Fxq -e "$p" -e "$((p+1))" <<<"$occupied"; then continue; fi
-        port_free "$p" && port_free "$((p+1))" || continue
+        if ! port_free "$p" || ! port_free "$((p+1))"; then continue; fi
         port=$p
         fallback=$((p+1))
         break
@@ -268,29 +290,42 @@ plan() {
 
 secret_hash() { sha256sum | cut -d' ' -f1; }
 
-# Keep a random ownership marker and a digest. The new secret only needs to
-# exist in the panel, its live MTG configuration and the private work directory.
-prepare_records() {
-    local middle suffix
-    email="tg-$(openssl rand -hex 8)"
-    remark="Telegram MTProto $email"
-    [[ $email =~ ^tg-[0-9a-f]{16}$ ]] || fail 'Failed to generate an ownership marker.'
+check_new_name() {
+    local name=$1
+    [[ $name =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$ ]] || fail 'Invalid client name.'
+    [[ $(sql "SELECT (SELECT count(*) FROM clients WHERE lower(email)=lower('$name'))+
+        (SELECT count(*) FROM client_traffics WHERE lower(email)=lower('$name'));") == 0 ]] ||
+        fail 'This client name is already in use. Choose a new name.'
+}
+
+# Keep secrets in the panel, its live MTG configuration and private work files.
+prepare_client() {
+    local name=$1 middle suffix
+    check_new_name "$name"
     middle=$(openssl rand -hex 16)
     suffix=$(printf %s "$sni" | od -An -v -tx1 | tr -d ' \n')
     [[ $middle =~ ^[0-9a-f]{32}$ && $suffix =~ ^[0-9a-f]+$ ]] || fail 'Failed to generate the secret.'
     printf 'ee%s%s' "$middle" "$suffix" >"$work/secret"
+    openssl rand -hex 12 | jq -Rn --rawfile secret "$work/secret" --arg email "$name" '
+        {email:$email,enable:true,secret:$secret,subId:input,totalGB:0,expiryTime:0,limitIp:0}' \
+        >"$work/client"
+}
+
+prepare_records() {
+    email="tg-$(openssl rand -hex 8)"
+    remark="Telegram MTProto $email"
+    [[ $email =~ ^tg-[0-9a-f]{16}$ ]] || fail 'Failed to generate an ownership marker.'
+    prepare_client "$email"
     digest=$(secret_hash <"$work/secret")
-    openssl rand -hex 12 | jq -Rn --rawfile secret "$work/secret" --arg remark "$remark" \
-        --arg email "$email" --arg sni "$sni" --argjson port "$port" --argjson drop "$fallback" '
+    jq -n --slurpfile clients "$work/client" --arg remark "$remark" \
+        --arg sni "$sni" --argjson port "$port" --argjson drop "$fallback" '
         {remark:$remark,protocol:"mtproto",enable:true,listen:"127.0.0.1",port:$port,
          excludeFromSub:true,trafficReset:"never",streamSettings:{},sniffing:{},
          settings:{fakeTlsDomain:$sni,proxyProtocolListener:true,routeThroughXray:false,debug:false,
            domainFronting:{ip:"127.0.0.1",port:$drop,proxyProtocol:false},
-           clients:[{email:$email,enable:true,secret:$secret,subId:input,totalGB:0,expiryTime:0,limitIp:0}]}}' \
+           clients:$clients}}' \
         >"$work/add"
-    [[ $(sql "SELECT (SELECT count(*) FROM clients WHERE lower(email)='$email')+
-        (SELECT count(*) FROM client_traffics WHERE lower(email)='$email')+
-        (SELECT count(*) FROM inbounds WHERE remark='$remark');") == 0 ]] ||
+    [[ $(sql "SELECT count(*) FROM inbounds WHERE remark='$remark';") == 0 ]] ||
         fail 'The generated client name is already in use.'
 }
 
@@ -361,7 +396,6 @@ identify() {
     if [[ -n $cid ]]; then
         sql "SELECT secret FROM clients WHERE id=$cid;" | tr -d '\n' >"$work/secret"
         [[ $(secret_hash <"$work/secret") == "$digest" ]] || fail 'Client secret changed. Review the installation manually.'
-        printf '"%s" = "%s"\n' "$email" "$(<"$work/secret")" >"$work/secret-line"
     fi
 }
 
@@ -375,15 +409,23 @@ save_ids() {
 # A dedicated inbound must not be deleted after other clients or hosts were
 # attached. Check both directions of the relationship, including orphan cleanup.
 validate_rows() {
-    local hosts links
+    local links
     [[ -n $cid ]] || fail 'The managed client was removed or renamed.'
     links=$(sql "SELECT inbound_id FROM client_inbounds WHERE client_id=$cid;")
     [[ $links == "$iid" && $(sql "SELECT count(*) FROM client_external_links WHERE client_id=$cid;") == 0 ]] ||
         fail 'This client has other links. Refusing to modify it.'
     if [[ -z $iid ]]; then return 0; fi
     [[ $(sql "SELECT client_id FROM client_inbounds WHERE inbound_id=$iid;") == "$cid" ]] ||
-        fail 'The inbound has additional or different clients.'
+        fail 'Rollback needs the original client alone. Detach additional clients in the panel first.'
+    validate_transport "$1"
+}
+
+# Live membership can change in 3x-ui. Keep the installation identity, public
+# host and local routing checks independent of exclusive rollback ownership.
+validate_transport() {
+    local hosts
     [[ $(sql "SELECT count(*) FROM inbounds WHERE id=$iid AND node_id IS NULL AND protocol='mtproto'
+         AND remark='$remark'
          AND listen='127.0.0.1' AND port=$port AND enable=1 AND exclude_from_sub=1
          AND json_extract(settings,'$.fakeTlsDomain')='$sni'
          AND json_extract(settings,'$.proxyProtocolListener')=1
@@ -399,14 +441,36 @@ validate_rows() {
         fail 'The public host is missing, shared or changed.'
 }
 
-# Ignore traffic counters. Retain the IDs and all other stable record fields
-# so rollback can refuse to discard edits made since installation.
+# The original byte-for-byte digest remains valid for old installations.
+# 3x-ui may reserialize settings and rotate snapshot_revision when attaching
+# or detaching a client. Compare the parsed settings on new snapshots.
 fingerprint() {
     sql -json "SELECT * FROM inbounds WHERE id=$iid;
                SELECT * FROM clients WHERE id=$cid;
                SELECT * FROM client_inbounds WHERE inbound_id=$iid;
                SELECT * FROM hosts WHERE inbound_id=$iid;" |
-        jq -cS 'map(del(.up,.down,.all_time,.last_traffic_reset_time,.updated_at))' | secret_hash
+        jq -cS --arg format "${1:-legacy}" '
+          map(del(.up,.down,.all_time,.last_traffic_reset_time,.updated_at) |
+            if $format == "stable" then
+              del(.snapshot_revision) |
+              if .protocol == "mtproto" then .settings |= fromjson else . end
+            else . end)' 2>/dev/null | secret_hash
+}
+
+# Never learn ownership from a database that has changed since installation.
+upgrade_digest() {
+    [[ ! -e $snapshot/records-v2 ]] || return 0
+    regular "$snapshot/records"
+    local old
+    old=$(<"$snapshot/records")
+    if [[ $(fingerprint) != "$old" ]]; then
+        log 'Legacy records already changed. Automatic rollback still requires the original snapshot match.'
+        return 0
+    fi
+    fingerprint stable >"$work/stable"
+    [[ $(fingerprint) == "$old" ]] || fail 'Panel records changed during inspection.'
+    put "$work/stable" "$snapshot/records-v2"
+    sync -f "$snapshot"
 }
 
 match_records() {
@@ -414,17 +478,92 @@ match_records() {
     [[ -n $iid ]] || fail 'The managed inbound was removed or renamed.'
     validate_rows complete
     regular "$snapshot/records"
-    [[ $(fingerprint) == "$(<"$snapshot/records")" ]] ||
+    local file="$snapshot/records" format=legacy actual
+    if [[ -e $snapshot/records-v2 ]]; then
+        file="$snapshot/records-v2"
+        regular "$file"
+        format=stable
+    fi
+    actual=$(fingerprint "$format")
+    [[ $actual == "$(<"$file")" ]] ||
         fail 'Managed records were edited. Review them in the panel before continuing.'
 }
 
 verify_link() {
-    api "clients/links/$email"
+    api "clients/links/${1:-$email}"
     jq -e --arg d "$domain" --rawfile key "$work/secret" '
         (.obj | type == "array" and length == 1) and
         (.obj[0] | startswith("tg://proxy?") and
          ((split("?")[1] | split("&") | sort) == (["server="+$d,"port=443","secret="+$key] | sort)))' \
         "$work/response" >/dev/null 2>&1 || fail 'The panel did not advertise the expected Telegram link.'
+}
+
+# IDs come from the original installation. Never infer the inbound from a
+# client name, which can also be attached to unrelated services.
+inspect_clients() {
+    local field=c.secret
+    if [[ ${mode:-} == --list-clients ]]; then field=NULL; fi
+    sql -json "SELECT c.id,c.email,c.enable,$field AS secret
+        FROM client_inbounds b LEFT JOIN clients c ON c.id=b.client_id
+        WHERE b.inbound_id=$iid ORDER BY c.id;" |
+        jq -ces 'add // [] |
+          if all(.[]; (.id | type == "number" and . > 0 and . < 1e15 and floor == .)
+            and (.email | type == "string" and length > 0 and (test("[[:cntrl:]]") | not))
+            and (.enable == 0 or .enable == 1))
+            and (unique_by(.id) | length) == length
+            and (unique_by(.email) | length) == length
+          then . else error("Invalid membership") end' >"$work/clients" 2>/dev/null ||
+        fail 'Invalid or ambiguous MTProto client records. Review the inbound in the panel.'
+    if [[ $field == NULL ]]; then return; fi
+    jq -r '.[] | select(.enable == 1) | "\(.email|@json) = \(.secret|@json)"' "$work/clients" |
+        sort >"$work/active"
+}
+
+list_clients() {
+    printf 'ID\tSTATE\tCLIENT\n'
+    jq -r '.[] | [.id, (if .enable == 1 then "enabled" else "disabled" end), .email] | @tsv' \
+        "$work/clients"
+}
+
+# FakeTLS secrets include the SNI used by the single nginx stream route.
+# MTG accepts both hexadecimal and unpadded URL-safe base64 encodings.
+check_secrets() {
+    local id key hex suffix
+    local -A seen=()
+    suffix=$(printf %s "$sni" | od -An -v -tx1 | tr -d ' \n')
+    jq -r '.[] | select(.enable == 1) |
+        if (.secret | type == "string" and test("^[A-Za-z0-9_-]{1,540}\\z"))
+        then [.id,.secret] | @tsv else error("Invalid secret") end' \
+        "$work/clients" >"$work/keys" 2>/dev/null || fail 'Invalid MTProto client secret.'
+    while IFS=$'\t' read -r id key; do
+        if [[ $key =~ ^([0-9a-fA-F]{2})+$ ]]; then
+            hex=${key,,}
+        else
+            while (( ${#key} % 4 )); do key+='='; done
+            hex=$(printf %s "$key" | tr '_-' '/+' | base64 -d 2>/dev/null | od -An -v -tx1 | tr -d ' \n') ||
+                fail "Invalid MTProto secret for client ID $id."
+        fi
+        [[ $hex =~ ^ee[0-9a-f]{32}$suffix$ ]] ||
+            fail "Client ID $id needs a FakeTLS secret for the configured MTProto SNI."
+        [[ -z ${seen[$hex]+present} ]] || fail "Duplicate MTProto secret for client ID $id."
+        seen[$hex]=1
+    done <"$work/keys"
+}
+
+select_client() {
+    local id=${1:-$cid}
+    [[ $id =~ ^[1-9][0-9]{0,14}$ ]] || fail 'Expected a numeric client ID.'
+    check_secrets
+    jq -erj --argjson id "$id" '.[] | select(.id == $id and .enable == 1) | .secret' \
+        "$work/clients" >"$work/secret" ||
+        fail 'No enabled client with this ID on the managed inbound. Use --list-clients.'
+    if [[ -z ${1:-} ]]; then
+        if [[ $(secret_hash <"$work/secret") != "$digest" ]] ||
+            ! jq -e --argjson id "$id" --arg name "$email" \
+                'any(.[]; .id == $id and .email == $name)' "$work/clients" >/dev/null; then
+            fail 'Original client changed. Select a current ID with --show-link ID.'
+        fi
+    fi
 }
 
 show_links() {
@@ -433,16 +572,61 @@ show_links() {
     printf 'https://t.me/proxy?server=%s&port=443&secret=%s\n' "$domain" "$(<"$work/secret")"
 }
 
+wait_mtg() {
+    local attempt
+    for ((attempt=0; attempt<30; attempt++)); do
+        if mtg_ready; then return 0; fi
+        sleep 1
+    done
+    fail 'MTG did not load the expected configuration. Check the panel.'
+}
+
+# Additional users belong to the operator. A failed or timed-out POST must
+# never arm installation rollback or delete a potentially committed client.
+add_client() {
+    local name=$1 id
+    check_new_name "$name"
+    cp -- "$work/clients" "$work/previous"
+    authenticate
+    inspect_clients
+    cmp -s "$work/clients" "$work/previous" || fail 'Client memberships changed during authentication.'
+    upgrade_digest
+    prepare_client "$name"
+    jq -n --slurpfile client "$work/client" --argjson iid "$iid" \
+        '{client:$client[0],inboundIds:[$iid]}' >"$work/add-client"
+    validate_transport complete
+    cmp -s "$stream" "$snapshot/after" || fail 'The nginx stream changed before client creation.'
+    adding=1
+    api clients/add "$work/add-client"
+    inspect_clients
+    id=$(jq -er --slurpfile old "$work/previous" --slurpfile new "$work/client" '
+        ($new[0]) as $c |
+        select(map(select(.email != $c.email)) == $old[0]) |
+        .[] | select(.email == $c.email and .enable == 1 and .secret == $c.secret) | .id
+        ' "$work/clients") || fail 'Could not verify the new client and existing memberships.'
+    [[ $id =~ ^[1-9][0-9]{0,14}$ &&
+       $(sql "SELECT inbound_id FROM client_inbounds WHERE client_id=$id;") == "$iid" ]] ||
+        fail 'The new client has unexpected inbound links.'
+    sql -json "SELECT sub_id FROM clients WHERE id=$id;" |
+        jq -e --slurpfile new "$work/client" '.[0].sub_id == $new[0].subId' >/dev/null ||
+        fail 'The panel returned a different subscription ID for the new client.'
+    check_secrets
+    verify_link "$name"
+    wait_mtg
+    adding=0
+    log "MTProto client added. Show its private links with --show-link $id"
+}
+
 create_proxy() {
-    local i
     # A timed-out POST can still commit. Keep a durable marker until we
     # have observed both records and recorded their permanent IDs.
     : >"$snapshot/creating"
     sync -f "$snapshot"
     api inbounds/add "$work/add"
     identify
-    [[ -n $iid ]] && jq -e --argjson id "$iid" '.obj.id == $id' "$work/response" >/dev/null ||
+    if [[ -z $iid ]] || ! jq -e --argjson id "$iid" '.obj.id == $id' "$work/response" >/dev/null; then
         fail 'The panel did not confirm the new inbound ID.'
+    fi
     validate_rows partial
     save_ids
     rm -f -- "$snapshot/creating"
@@ -452,17 +636,16 @@ create_proxy() {
     validate_rows complete
     fingerprint >"$work/records"
     put "$work/records" "$snapshot/records"
+    upgrade_digest
     verify_link
-    for i in {1..30}; do
-        if mtg_ready; then return 0; fi
-        sleep 1
-    done
-    fail 'The panel did not start MTG on the expected loopback socket with the new secret.'
+    inspect_clients
+    check_secrets
+    wait_mtg
 }
 
 remove_proxy() {
-    local old_id=$iid old_client i
-    if [[ -f $snapshot/ids ]]; then read -r old_id old_client <"$snapshot/ids"; fi
+    local old_id=$iid i
+    if [[ -f $snapshot/ids ]]; then read -r old_id _ <"$snapshot/ids"; fi
     printf '{}\n' >"$work/delete"
     if [[ -n $iid ]]; then
         validate_rows partial
@@ -482,7 +665,7 @@ remove_proxy() {
         [[ $(sql "SELECT count(*) FROM clients WHERE id=$cid;") == 0 ]] || fail 'The client still exists.'
     fi
     if [[ -n $old_id ]]; then
-        for i in {1..15}; do
+        for ((i=0; i<15; i++)); do
             if port_free "$port"; then break; fi
             sleep 1
         done
@@ -533,6 +716,9 @@ cleanup() {
     trap '' INT TERM HUP
     set +e
     if [[ -n $tmp ]]; then rm -f -- "$tmp"; fi
+    if (( adding )); then
+        log 'The panel may have saved the client. Check --list-clients and the panel before retrying.'
+    fi
     if (( armed )); then
         log 'Installation failed. Attempting to roll back the managed changes.'
         (set -Eeuo pipefail; rollback)
@@ -557,7 +743,7 @@ apply() {
     put "$snapshot/after" "$stream"
     reload_stream after
     match_records
-    mtg_ready && nginx_ready || fail 'The new loopback listeners are not healthy.'
+    if ! mtg_ready || ! nginx_ready; then fail 'The new loopback listeners are not healthy.'; fi
     sync -f "$snapshot"
     rm -f -- "$snapshot/pending"
     armed=0
@@ -566,16 +752,52 @@ apply() {
     log 'Rollback: sudo bash x-ui-tgproxy.sh --rollback'
 }
 
+installed_proxy() {
+    local arg=$1
+    cmp -s "$stream" "$snapshot/after" || fail 'The live nginx stream differs from the managed version.'
+    regular "$snapshot/ids"
+    regular "$snapshot/records"
+    read -r iid cid <"$snapshot/ids"
+    [[ $iid =~ ^[1-9][0-9]{0,14}$ && $cid =~ ^[1-9][0-9]{0,14}$ ]] || fail 'Invalid installation IDs.'
+    validate_transport complete
+    inspect_clients
+    if [[ $mode == --list-clients ]]; then
+        list_clients
+        return
+    fi
+    if [[ $mode == --show-link ]]; then
+        select_client "$arg"
+    else
+        check_secrets
+    fi
+    if ! mtg_ready || ! nginx_ready; then fail 'Check the managed MTG client configuration and nginx listeners.'; fi
+    case $mode in
+        --show-link) show_links ;;
+        --add-client) add_client "$arg" ;;
+        --check|--apply)
+            if [[ $mode == --apply ]]; then upgrade_digest; fi
+            log "MTProto configured on $domain:443. Enabled clients: $(wc -l <"$work/active")."
+            log 'Use --list-clients to see client IDs and --show-link ID for a private link.'
+            ;;
+    esac
+}
+
 main() {
     local cmd
-    (( $# <= 1 )) || fail 'Choose one mode. Never pass credentials as arguments.'
     case $mode in
-        -h|--help) usage; exit 0 ;;
-        --check|--apply|--show-link|--rollback) ;;
+        --add-client)
+            [[ $# == 2 && $2 =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$ ]] ||
+                fail 'Use --add-client NAME. See --help for the allowed characters.' ;;
+        --show-link)
+            [[ $# == 1 || ( $# == 2 && $2 =~ ^[1-9][0-9]{0,14}$ ) ]] ||
+                fail 'Use --show-link [ID] with a numeric ID from --list-clients.' ;;
+        --check|--apply|--list-clients|--rollback|-h|--help)
+            (( $# <= 1 )) || fail 'Choose one mode. Never pass credentials as arguments.'
+            if [[ $mode == -h || $mode == --help ]]; then usage; exit 0; fi ;;
         *) usage >&2; fail 'Unknown option.' ;;
     esac
     (( EUID == 0 )) || fail 'Run as root.'
-    for cmd in sqlite3 jq openssl nginx systemctl ss sha256sum curl flock awk od realpath sync; do
+    for cmd in sqlite3 jq openssl nginx systemctl ss sha256sum curl flock awk od realpath sync sort base64 cmp wc; do
         command -v "$cmd" >/dev/null || fail "Missing command: $cmd"
     done
     [[ ! -L /run/3x-ui-pro-update.lock ]] || fail 'Unexpected lock file symlink.'
@@ -597,16 +819,14 @@ main() {
         return 0
     fi
     nginx -t >"$work/test.log" 2>&1 || fail 'The existing nginx configuration is invalid.'
-    panel_ready "$webport" && panel_ready 443 || fail 'The local HTTPS panel or its public route is unavailable.'
+    if ! panel_ready "$webport" || ! panel_ready 443; then
+        fail 'The local HTTPS panel or its public route is unavailable.'
+    fi
     if [[ -n $snapshot ]]; then
-        cmp -s "$stream" "$snapshot/after" || fail 'The live nginx stream differs from the managed version.'
-        match_records
-        mtg_ready && nginx_ready || fail 'Check the managed MTG and nginx loopback listeners.'
-        log "MTProto already configured for $email on $domain:443. No changes applied."
-        if [[ $mode == --show-link ]]; then show_links; fi
+        installed_proxy "${2:-}"
         return 0
     fi
-    [[ $mode != --show-link ]] || fail 'No active managed proxy.'
+    [[ $mode == --check || $mode == --apply ]] || fail 'No active managed proxy. Use --apply first.'
     plan
     if [[ $mode == --apply ]]; then
         apply
