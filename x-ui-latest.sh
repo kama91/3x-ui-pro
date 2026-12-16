@@ -1,5 +1,5 @@
 #!/bin/bash
-# Project repository: https://github.com/kama91/3x-ui-ultimate
+# Project repository: https://github.com/kama91/3x-ui-pro
 [[ $EUID -ne 0 ]] && { echo "Run as root: sudo bash $0"; exit 1; }
 
 # ─── Output helpers ──────────────────────────────────────────────────────────
