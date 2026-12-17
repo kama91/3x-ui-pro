@@ -9,13 +9,21 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 unset CDPATH BASH_ENV ENV token SSLKEYLOGFILE
 cd /
 
-readonly db=/etc/x-ui/x-ui.db app=/usr/local/x-ui/x-ui
+readonly db=/etc/x-ui/x-ui.db
+readonly app=/usr/local/x-ui/x-ui
 readonly vault=/var/backups/3x-ui-pro-watchdog
 readonly dropin=/etc/systemd/system/x-ui.service.d/30-xui-watchdog.conf
 readonly target=https://www.cloudflare.com/cdn-cgi/trace
+
 mode=${1:---check}
-work='' tmp='' token='' domain='' webport='' base='' xray=''
-tag='' remark='' port='' iid=0 digest=- armed=0 activating=0
+work='' tmp=''
+domain='' webport='' base='' token=''
+xray='' tag='' remark='' port='' iid=0 digest=-
+
+# A failed inbound request needs rollback. After the override changes,
+# rollback also has to reload systemd and restart the panel.
+armed=0
+activating=0
 
 log() { printf '%s\n' "$*" >&2; }
 fail() { log "ERROR: $*"; exit 1; }
@@ -24,7 +32,7 @@ usage() {
     cat <<'HELP'
 sudo bash x-ui-watchdog.sh [--check | --apply | --rollback]
 
---check     Inspect an existing 3x-ui v3.12.0 server. After setup, verify
+--check     Inspect an existing 3x-ui server. After setup, verify
             the monitor environment, loopback listener and HTTPS probe.
             This is the default. No panel token or service changes.
 --apply     Create an isolated Mixed inbound via the local API, test SOCKS
@@ -120,8 +128,10 @@ inspect_panel() {
     regular "$app"
     regular "$db"
     version=$("$app" -v 2>/dev/null) || fail 'Cannot determine the panel version.'
-    [[ $version =~ ^(x-ui[[:space:]]+)?v?3\.12\.0$ ]] ||
-        fail 'This add-on targets 3x-ui v3.12.0. Check the installed version.'
+    [[ $version =~ ^(x-ui[[:blank:]]+)?v?((0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2})$ ]] ||
+        fail 'Expected a stable 3x-ui version in major.minor.patch format.'
+    printf '%s\n' 3.12.0 "${BASH_REMATCH[2]}" | sort -VC ||
+        fail 'This add-on requires 3x-ui v3.12.0 or later. Run x-ui-migrate.sh first.'
     case $(uname -m) in
         x86_64|amd64) xray=/usr/local/x-ui/bin/xray-linux-amd64 ;;
         aarch64|arm64) xray=/usr/local/x-ui/bin/xray-linux-arm64 ;;
@@ -149,14 +159,21 @@ inspect_panel() {
     read_layout
 }
 
+# Loopback listener and tunnel checks
+
 choose_port() {
     local candidate busy
     # Reserve disabled local inbounds too. No public listener or firewall rule.
     sql 'SELECT port FROM inbounds WHERE node_id IS NULL;' >"$work/ports"
     for candidate in {1080..1099}; do
-        if grep -Fxq "$candidate" "$work/ports"; then continue; fi
+        if grep -Fxq "$candidate" "$work/ports"; then
+            continue
+        fi
         busy=$(ss -H -ltn "sport = :$candidate") || fail 'Cannot inspect TCP listeners.'
-        if [[ -z $busy ]]; then port=$candidate; return; fi
+        if [[ -z $busy ]]; then
+            port=$candidate
+            return
+        fi
     done
     fail 'No free loopback TCP port in 1080-1099.'
 }
@@ -206,14 +223,16 @@ probe() {
 }
 
 wait_for() {
-    local deadline=$((SECONDS + 45))
-    until "$1" "${@:3}"; do
-        (( SECONDS < deadline )) || fail "$2"
+    local check=$1 message=$2 deadline=$((SECONDS + 45))
+    shift 2
+    until "$check" "$@"; do
+        (( SECONDS < deadline )) || fail "$message"
         sleep 1
     done
 }
 
-# Record only ownership information. Never source state as shell code.
+# Managed inbound ownership
+
 save_state() {
     tmp=$(mktemp "$vault/.state.XXXXXXXX")
     printf '%s %s %s %s\n' "$tag" "$port" "$iid" "$digest" >"$tmp"
@@ -227,10 +246,14 @@ load_state() {
     private_dir "$vault"
     regular "$vault/current"
     [[ $(stat -c '%u:%a' "$vault/current") == 0:600 ]] || fail 'Unsafe watchdog state.'
+    # Parse the saved fields as data. Never source state as shell code.
     entry=$(<"$vault/current")
     [[ $entry =~ ^(wd-[0-9a-f]{16})\ (10[89][0-9])\ (0|[1-9][0-9]{0,14})\ (-|[0-9a-f]{64})$ ]] ||
         fail 'Invalid watchdog state.'
-    tag=${BASH_REMATCH[1]} port=${BASH_REMATCH[2]} iid=${BASH_REMATCH[3]} digest=${BASH_REMATCH[4]}
+    tag=${BASH_REMATCH[1]}
+    port=${BASH_REMATCH[2]}
+    iid=${BASH_REMATCH[3]}
+    digest=${BASH_REMATCH[4]}
     remark="Xray watchdog $tag"
     if [[ -e $dropin || -L $dropin ]]; then
         regular "$dropin"
@@ -269,6 +292,8 @@ check_ownership() {
     fi
 }
 
+# Setup and verification
+
 prepare() {
     [[ ! -e $dropin && ! -L $dropin ]] || fail 'A watchdog override already exists without its managed state.'
     monitor_environment && [[ ! -s $work/live ]] || fail 'Review the existing tunnel monitor environment first.'
@@ -276,11 +301,15 @@ prepare() {
     if [[ -s $work/unit ]]; then
         fail 'The service already sets tunnel monitor variables.'
     fi
-    if [[ -e $vault || -L $vault ]]; then private_dir "$vault"; fi
+
+    if [[ -e $vault || -L $vault ]]; then
+        private_dir "$vault"
+    fi
     [[ $(realpath -m "$dropin") == "$dropin" && $(realpath -m "$vault") == "$vault" ]] ||
         fail 'Unexpected symbolic link for watchdog settings or state.'
     [[ $(sql "SELECT count(*) FROM inbounds WHERE tag GLOB 'wd-????????????????' AND remark='Xray watchdog '||tag;") == 0 ]] ||
         fail 'Found an earlier watchdog inbound without its state. Review the panel before continuing.'
+
     choose_port
     log "Ready to create a private Mixed inbound on 127.0.0.1:$port. No firewall or nginx edits."
 }
@@ -295,17 +324,22 @@ add_inbound() {
         {remark:$name,tag:$tag,protocol:"mixed",enable:true,listen:"127.0.0.1",port:$port,
          excludeFromSub:true,trafficReset:"never",expiryTime:0,total:0,
          settings:{auth:"noauth",udp:false,ip:"127.0.0.1"},streamSettings:{},sniffing:{enabled:false}}' >"$work/add"
-    if [[ ! -d $vault ]]; then install -d -m 700 -- "$vault"; fi
-    private_dir "$vault"
+
     # A timed-out POST may still commit. Record the unique tag before sending it.
+    if [[ ! -d $vault ]]; then
+        install -d -m 700 -- "$vault"
+    fi
+    private_dir "$vault"
     save_state
     armed=1
     api inbounds/add "$work/add"
+
     iid=$(jq -er '.obj.id | numbers' "$work/response") || fail 'The panel did not return an inbound ID.'
     [[ $iid =~ ^[1-9][0-9]{0,14}$ ]] || fail 'Invalid inbound ID.'
     check_ownership
     digest=$(fingerprint)
     save_state
+
     wait_for listening 'The Xray loopback listener did not become ready.'
     probe || fail 'The HTTPS probe through local Xray failed. Check outbound connectivity to Cloudflare.'
 }
@@ -326,12 +360,10 @@ verify() {
     log 'Probes every 30s, timeout 10s, restart Xray after 3 failures, cooldown 5m.'
 }
 
-apply() {
-    log 'This operation restarts x-ui once and interrupts active connections.'
-    authenticate
-    add_inbound
-    log 'The local proxy passed the HTTPS probe. Enabling the built-in monitor.'
-    if [[ ! -d ${dropin%/*} ]]; then install -d -m 755 -- "${dropin%/*}"; fi
+install_override() {
+    if [[ ! -d ${dropin%/*} ]]; then
+        install -d -m 755 -- "${dropin%/*}"
+    fi
     tmp=$(mktemp "${dropin%/*}/.watchdog.XXXXXXXX")
     render_dropin >"$tmp"
     chmod 644 "$tmp"
@@ -340,11 +372,22 @@ apply() {
     activating=1
     rm -f -- "$tmp"
     tmp=''
+}
+
+apply() {
+    log 'This operation restarts x-ui once and interrupts active connections.'
+    authenticate
+    add_inbound
+
+    log 'The local proxy passed the HTTPS probe. Enabling the built-in monitor.'
+    install_override
     restart_panel
     wait_for listening 'The private Xray listener did not return after service restart.'
     verify
     armed=0
 }
+
+# Rollback and cleanup
 
 port_closed() {
     local sockets
@@ -362,15 +405,7 @@ identify_inbound() {
     fi
 }
 
-rollback() {
-    local found=''
-    load_state
-    # Refuse an edited or shared inbound and invalid credentials before
-    # interrupting a working installation. A stopped panel must start first.
-    if [[ $mode == --rollback ]]; then
-        identify_inbound
-        if [[ -n $found ]] && panel_ready "$webport"; then authenticate; fi
-    fi
+disable_monitor() {
     # Remove the exact managed override before deleting its probe endpoint.
     # This also permits recovery if the panel stopped or the target is down.
     if [[ -f $dropin ]]; then
@@ -383,10 +418,28 @@ rollback() {
     fi
     monitor_environment && [[ ! -s $work/live ]] ||
         fail 'The panel still has tunnel monitor variables. Keeping the inbound for manual review.'
+}
 
+rollback() {
+    # identify_inbound refreshes this ID before and after the panel restart.
+    local found=''
+    load_state
+
+    # Refuse an edited or shared inbound and invalid credentials before
+    # interrupting a working installation. A stopped panel must start first.
+    if [[ $mode == --rollback ]]; then
+        identify_inbound
+        if [[ -n $found ]] && panel_ready "$webport"; then
+            authenticate
+        fi
+    fi
+
+    disable_monitor
     identify_inbound
     if [[ -n $found ]]; then
-        if [[ -z $token ]]; then authenticate; fi
+        if [[ -z $token ]]; then
+            authenticate
+        fi
         printf '{}\n' >"$work/delete"
         check_ownership
         api "inbounds/del/$iid" "$work/delete"
@@ -417,41 +470,63 @@ cleanup() {
     exit "$rc"
 }
 
-main() {
-    local cmd
+# Command line and execution
+
+parse_arguments() {
     (( $# <= 1 )) || fail 'Choose one mode. Never pass credentials as arguments.'
     case $mode in
-        -h|--help) usage; return ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
         --check|--apply|--rollback) ;;
-        *) usage >&2; fail 'Unknown option.' ;;
+        *)
+            usage >&2
+            fail 'Unknown option.'
+            ;;
     esac
+}
+
+prepare_run() {
+    local cmd
     (( EUID == 0 )) || fail 'Run as root.'
     for cmd in sqlite3 jq openssl systemctl ss sha256sum curl flock awk realpath sync sort cmp; do
         command -v "$cmd" >/dev/null || fail "Missing command: $cmd"
     done
+
     [[ ! -L /run/3x-ui-pro-update.lock ]] || fail 'Unexpected symbolic link for the service lock.'
     exec 9>/run/3x-ui-pro-update.lock
     flock -n 9 || fail 'Another maintenance task or certificate renewal is running.'
     [[ ! -e /var/lib/3x-ui-pro-update.pending && ! -L /var/lib/3x-ui-pro-update.pending ]] ||
         fail 'Resolve the unfinished panel upgrade first.'
+
     work=$(mktemp -d -- /run/3x-ui-watchdog.XXXXXXXX)
     trap cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
     private_dir "$work"
+}
+
+main() {
+    parse_arguments "$@"
+    prepare_run
     inspect_panel
+
     if [[ $mode == --rollback ]]; then
         [[ -e $vault/current ]] || fail 'No managed watchdog to remove.'
         rollback
         return
     fi
+
     panel_ready "$webport" || fail 'The local HTTPS panel is unavailable.'
+    # Both --check and a repeated --apply verify the existing installation.
     if [[ -e $vault/current || -L $vault/current ]]; then
         load_state
         verify
         return
     fi
+
     prepare
     if [[ $mode == --apply ]]; then
         apply

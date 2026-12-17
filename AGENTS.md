@@ -6,8 +6,8 @@ This repository contains Bash scripts for a two-domain 3x-ui installation. [READ
 
 | File | Responsibility |
 | --- | --- |
-| [x-ui-install.sh](x-ui-install.sh) | Fresh installation. Creates a new v3.12.0 panel and hardened nginx sites on a clean server, configures Certbot, cron and UFW, and downloads assets from `GITHUB_RAW`. |
-| [x-ui-migrate.sh](x-ui-migrate.sh) | In-place migration to v3.12.0, nginx configuration, service hardening, certificate renewal and rollback. |
+| [x-ui-install.sh](x-ui-install.sh) | Fresh installation. Installs the latest stable 3x-ui release and hardened nginx sites on a clean server, configures Certbot, cron and UFW, and downloads assets from `GITHUB_RAW`. |
+| [x-ui-migrate.sh](x-ui-migrate.sh) | In-place migration to the latest stable 3x-ui release, nginx configuration, service hardening, certificate renewal and rollback. |
 | [x-ui-clash.sh](x-ui-clash.sh) | Stages, verifies, switches and rolls back native Clash subscriptions. |
 | [x-ui-tgproxy.sh](x-ui-tgproxy.sh) | Manages MTProto through the local panel API and nginx stream routing. SQLite access is read-only. |
 | [x-ui-watchdog.sh](x-ui-watchdog.sh) | Enables the built-in Xray tunnel monitor via a loopback Mixed inbound and a systemd override. Uses the local panel API for changes and reads SQLite only. |

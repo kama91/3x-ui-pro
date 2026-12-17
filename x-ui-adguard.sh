@@ -1,21 +1,9 @@
 #!/usr/bin/env bash
 # x-ui-adguard.sh — install AdGuard Home behind the existing 3x-ui panel domain
 #
-# What it does:
-#   1. Finds the panel domain in the current or legacy nginx site
-#   2. Downloads the latest AdGuard Home release to /opt/AdGuardHome
-#   3. Pre-seeds AdGuardHome.yaml (skips the first-run wizard):
-#        - web UI on 127.0.0.1:<random port>  (never exposed directly)
-#        - plain DNS on 127.0.0.1:<random port> (localhost only, no port-53
-#          conflict with systemd-resolved)
-#        - DoH upstreams, allow_unencrypted_doh for the nginx bridge
-#   4. Adds nginx locations on the PANEL domain (no separate domain needed):
-#        - /dns-query            → DNS-over-HTTPS endpoint (standard path)
-#        - /adg-<random>/        → AdGuard Home admin UI
-#   5. Prints the admin URL, credentials and the DoH URL for clients
-#
-# Re-run safe: keeps the existing AdGuardHome.yaml (settings + password),
-# reuses the admin path and ports already present in nginx/yaml.
+# AdGuard Home listens on loopback. nginx serves DNS-over-HTTPS at /dns-query
+# and the admin UI at /adg-<random>/ on the panel domain.
+# Re-running this script keeps the existing configuration and credentials.
 #
 # Usage:
 #   bash x-ui-adguard.sh                # install / repair
@@ -32,53 +20,72 @@ AGH_SNIPPET="/etc/nginx/snippets/adguard.conf"
 AGH_MAPS="/etc/nginx/sites-available/00-maps.conf"
 AGH_SERVICE="AdGuardHome"
 
-# ── colour helpers ────────────────────────────────────────────────────────────
 red()   { printf '\033[31m%s\033[0m\n' "$*"; }
 green() { printf '\033[32m%s\033[0m\n' "$*"; }
 blue()  { printf '\033[34m[*] %s\033[0m\n' "$*"; }
 die()   { red "ERROR: $*" >&2; exit 1; }
 
-[[ $EUID -eq 0 ]] || die "Run as root: sudo bash $0"
+# Command line and preflight
+parse_arguments() {
+    while (( $# )); do
+        case "$1" in
+            -uninstall)
+                uninstall="${2:-}"
+                shift 2
+                ;;
+            *)
+                die "Unknown argument: $1 (supported: -uninstall y)"
+                ;;
+        esac
+    done
+}
 
-# ── parse args ────────────────────────────────────────────────────────────────
-uninstall=""
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        -uninstall) uninstall="${2:-}"; shift 2;;
-        *) die "Unknown argument: $1 (supported: -uninstall y)";;
-    esac
-done
-
-[[ ! -L /run/3x-ui-pro-update.lock ]] || die 'Unexpected lock file symlink.'
-exec 9>/run/3x-ui-pro-update.lock
-flock -n 9 || die 'Another 3x-ui maintenance task is running.'
-[[ ! -e /var/lib/3x-ui-pro-update.pending ]] || die 'Resolve the unfinished panel upgrade first.'
-[[ ! -e /var/backups/3x-ui-pro-clash/current ]] ||
-    die 'Roll back the native Clash migration before changing the panel site.'
+lock_maintenance() {
+    [[ ! -L /run/3x-ui-pro-update.lock ]] || die 'Unexpected lock file symlink.'
+    exec 9>/run/3x-ui-pro-update.lock
+    flock -n 9 || die 'Another 3x-ui maintenance task is running.'
+    [[ ! -e /var/lib/3x-ui-pro-update.pending ]] || die 'Resolve the unfinished panel upgrade first.'
+    [[ ! -e /var/backups/3x-ui-pro-clash/current ]] ||
+        die 'Roll back the native Clash migration before changing the panel site.'
+}
 
 # Both panel templates terminate TLS on 7443. Only the hardened one binds
 # exclusively to loopback and uses per-route connection and request limits.
-blue "Detecting panel domain..."
-vhost=""
-for f in /etc/nginx/sites-available/*; do
-    [[ -f $f && ! -L $f ]] || continue
-    grep -Eq '^[[:space:]]*listen (127\.0\.0\.1:)?7443 ssl( http2)? proxy_protocol;' "$f" || continue
-    [[ -z $vhost ]] || die 'More than one panel site listens on 7443.'
-    vhost=$f
-done
-[[ -n $vhost ]] || die 'Panel site on port 7443 not found.'
-domain=${vhost##*/}
-[[ $domain =~ ^[A-Za-z0-9.-]+$ && /etc/nginx/sites-enabled/$domain -ef $vhost ]] &&
-    grep -Fqx "    server_name $domain;" "$vhost" || die 'Unexpected panel site layout.'
-[[ ! -L $AGH_SNIPPET && ( ! -e $AGH_SNIPPET || -f $AGH_SNIPPET ) ]] ||
-    die 'Unexpected AdGuard snippet file.'
-hardened=0
-if grep -Fq 'listen 127.0.0.1:7443 ssl' "$vhost"; then
-    hardened=1
-    [[ -f $AGH_MAPS && ! -L $AGH_MAPS && /etc/nginx/sites-enabled/00-maps.conf -ef $AGH_MAPS ]] ||
-        die 'Unexpected nginx maps layout.'
-fi
+find_panel_site() {
+    local site
 
+    blue "Detecting panel domain..."
+    vhost=""
+    for site in /etc/nginx/sites-available/*; do
+        [[ -f $site && ! -L $site ]] || continue
+        grep -Eq '^[[:space:]]*listen (127\.0\.0\.1:)?7443 ssl( http2)? proxy_protocol;' "$site" || continue
+        [[ -z $vhost ]] || die 'More than one panel site listens on 7443.'
+        vhost=$site
+    done
+    [[ -n $vhost ]] || die 'Panel site on port 7443 not found.'
+
+    domain=${vhost##*/}
+    [[ $domain =~ ^[A-Za-z0-9.-]+$ && /etc/nginx/sites-enabled/$domain -ef $vhost ]] &&
+        grep -Fqx "    server_name $domain;" "$vhost" || die 'Unexpected panel site layout.'
+    [[ ! -L $AGH_SNIPPET && ( ! -e $AGH_SNIPPET || -f $AGH_SNIPPET ) ]] ||
+        die 'Unexpected AdGuard snippet file.'
+
+    hardened=0
+    if grep -Fq 'listen 127.0.0.1:7443 ssl' "$vhost"; then
+        hardened=1
+        [[ -f $AGH_MAPS && ! -L $AGH_MAPS && /etc/nginx/sites-enabled/00-maps.conf -ef $AGH_MAPS ]] ||
+            die 'Unexpected nginx maps layout.'
+    fi
+}
+
+prepare_run() {
+    [[ $EUID -eq 0 ]] || die "Run as root: sudo bash $0"
+    parse_arguments "$@"
+    lock_maintenance
+    find_panel_site
+}
+
+# nginx routes for hardened and legacy panel sites
 # BEGIN shared _nginx_limit_zones _nginx_headers _nginx_adguard
 _nginx_limit_zones() {
     local group
@@ -191,6 +198,8 @@ adguard_maps() {
     _nginx_limit_zones
 }
 
+# Keep the rollback traps inside this subshell. Only replace files after
+# checking both the panel include and the expected nginx limit zones.
 configure_routes() (
     local enable=$1 work armed=0 current=0 proxy_headers agh_port=${agh_web_port:-}
     work=$(mktemp -d /run/3x-ui-adguard.XXXXXXXX)
@@ -249,83 +258,95 @@ configure_routes() (
     armed=0
 )
 
-# ── uninstall ─────────────────────────────────────────────────────────────────
-if [[ "$uninstall" == "y" ]]; then
+# AdGuard Home installation and removal
+uninstall_adguard() {
     blue "Uninstalling AdGuard Home..."
     configure_routes 0
     systemctl stop "$AGH_SERVICE" 2>/dev/null || true
     [[ -x "${AGH_DIR}/AdGuardHome" ]] && "${AGH_DIR}/AdGuardHome" -s uninstall 2>/dev/null || true
     rm -rf "$AGH_DIR"
     green "AdGuard Home removed."
-    exit 0
-fi
+}
 
-[[ -f "$XUIDB" ]] || die "x-ui.db not found at $XUIDB — install 3x-ui first"
+rand_str() { tr -dc 'a-zA-Z0-9' </dev/urandom | head -c "$1" || true; }
 
-# ── helpers ───────────────────────────────────────────────────────────────────
-rand_str()  { tr -dc 'a-zA-Z0-9' </dev/urandom | head -c "$1" || true; }
 free_port() {
-    local p
+    local port
     while true; do
-        p=$(( ((RANDOM<<15)|RANDOM) % 49152 + 10000 ))
-        ss -Hln "sport = :$p" 2>/dev/null | grep -q . || { echo "$p"; return; }
+        port=$(( ((RANDOM << 15) | RANDOM) % 49152 + 10000 ))
+        if ! ss -Hln "sport = :$port" 2>/dev/null | grep -q .; then
+            echo "$port"
+            return
+        fi
     done
 }
 
-# ── detect or generate admin path ─────────────────────────────────────────────
-agh_path=""
-if [[ -f "$AGH_SNIPPET" ]]; then
-    agh_path=$(grep -oP 'location /\Kadg-[a-zA-Z0-9]+' "$AGH_SNIPPET" | head -1 || true)
-fi
-if [[ -n "$agh_path" ]]; then
-    blue "Admin path reused: /${agh_path}/"
-else
-    agh_path="adg-$(rand_str 12)"
-    blue "Admin path generated: /${agh_path}/"
-fi
+select_admin_path() {
+    agh_path=""
+    if [[ -f "$AGH_SNIPPET" ]]; then
+        agh_path=$(grep -oP 'location /\Kadg-[a-zA-Z0-9]+' "$AGH_SNIPPET" | head -1 || true)
+    fi
 
-# ── detect or generate ports ──────────────────────────────────────────────────
-agh_web_port=""
-if [[ -f "$AGH_YAML" ]]; then
-    agh_web_port=$(grep -oP '^\s*address:\s*127\.0\.0\.1:\K\d+' "$AGH_YAML" | head -1 || true)
-fi
-if [[ -n "$agh_web_port" ]]; then
-    blue "Web port reused: $agh_web_port"
-else
-    agh_web_port=$(free_port)
-    blue "Web port generated: $agh_web_port"
-fi
-agh_dns_port=$(free_port)
+    if [[ -n "$agh_path" ]]; then
+        blue "Admin path reused: /${agh_path}/"
+    else
+        agh_path="adg-$(rand_str 12)"
+        blue "Admin path generated: /${agh_path}/"
+    fi
+}
 
-# ── install packages ──────────────────────────────────────────────────────────
-blue "Installing packages..."
-apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y -q curl tar ca-certificates apache2-utils
+select_ports() {
+    agh_web_port=""
+    if [[ -f "$AGH_YAML" ]]; then
+        agh_web_port=$(grep -oP '^\s*address:\s*127\.0\.0\.1:\K\d+' "$AGH_YAML" | head -1 || true)
+    fi
 
-# ── download AdGuard Home ─────────────────────────────────────────────────────
-case "$(uname -m)" in
-    x86_64)  agh_arch="amd64";;
-    aarch64) agh_arch="arm64";;
-    armv7l)  agh_arch="armv7";;
-    *) die "Unsupported architecture: $(uname -m)";;
-esac
+    if [[ -n "$agh_web_port" ]]; then
+        blue "Web port reused: $agh_web_port"
+    else
+        agh_web_port=$(free_port)
+        blue "Web port generated: $agh_web_port"
+    fi
+    agh_dns_port=$(free_port)
+}
 
-if [[ -x "${AGH_DIR}/AdGuardHome" ]]; then
-    blue "AdGuard Home binary already present — keeping it (it self-updates from the UI)."
-else
+install_dependencies() {
+    blue "Installing packages..."
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -q curl tar ca-certificates apache2-utils
+}
+
+install_adguard_binary() {
+    local agh_arch
+    case "$(uname -m)" in
+        x86_64)  agh_arch="amd64" ;;
+        aarch64) agh_arch="arm64" ;;
+        armv7l)  agh_arch="armv7" ;;
+        *) die "Unsupported architecture: $(uname -m)" ;;
+    esac
+
+    if [[ -x "${AGH_DIR}/AdGuardHome" ]]; then
+        blue "AdGuard Home binary already present — keeping it (it self-updates from the UI)."
+        return
+    fi
+
     blue "Downloading AdGuard Home (linux_${agh_arch})..."
     curl -fsSL "https://github.com/AdguardTeam/AdGuardHome/releases/latest/download/AdGuardHome_linux_${agh_arch}.tar.gz" \
         | tar -xz -C /opt
     [[ -x "${AGH_DIR}/AdGuardHome" ]] || die "Download/extract failed — ${AGH_DIR}/AdGuardHome missing"
-fi
+}
 
-# ── seed config (first install only — never clobber an existing config) ──────
-new_credentials=0
-agh_user="admin"
-agh_pass=""
-if [[ -f "$AGH_YAML" ]]; then
-    blue "Existing AdGuardHome.yaml found — keeping settings and credentials."
-else
+seed_config() {
+    local agh_hash
+    new_credentials=0
+    agh_user="admin"
+    agh_pass=""
+
+    if [[ -f "$AGH_YAML" ]]; then
+        blue "Existing AdGuardHome.yaml found — keeping settings and credentials."
+        return
+    fi
+
     blue "Generating AdGuardHome.yaml..."
     new_credentials=1
     agh_pass=$(rand_str 20)
@@ -367,57 +388,91 @@ filters:
 schema_version: 28
 EOF
     chmod 600 "$AGH_YAML"
-fi
+}
 
-# ── systemd service ───────────────────────────────────────────────────────────
-if systemctl list-unit-files --type=service 2>/dev/null | grep -q "^${AGH_SERVICE}\.service"; then
-    blue "Restarting AdGuard Home service..."
-    systemctl restart "$AGH_SERVICE"
-else
-    blue "Installing AdGuard Home service..."
-    "${AGH_DIR}/AdGuardHome" -s install
-fi
+start_service() {
+    if systemctl list-unit-files --type=service 2>/dev/null | grep -q "^${AGH_SERVICE}\.service"; then
+        blue "Restarting AdGuard Home service..."
+        systemctl restart "$AGH_SERVICE"
+    else
+        blue "Installing AdGuard Home service..."
+        "${AGH_DIR}/AdGuardHome" -s install
+    fi
+}
 
-blue "Waiting for AdGuard Home to come up..."
-agh_up=0
-for _ in $(seq 1 20); do
-    if curl -fso /dev/null "http://127.0.0.1:${agh_web_port}/"; then agh_up=1; break; fi
-    sleep 0.5
-done
-[[ $agh_up -eq 1 ]] || die "AdGuard Home did not start on 127.0.0.1:${agh_web_port} — check: journalctl -u ${AGH_SERVICE}"
+wait_for_service() {
+    local attempt
+    blue "Waiting for AdGuard Home to come up..."
+    for attempt in $(seq 1 20); do
+        if curl -fso /dev/null "http://127.0.0.1:${agh_web_port}/"; then
+            return
+        fi
+        sleep 0.5
+    done
+    die "AdGuard Home did not start on 127.0.0.1:${agh_web_port} — check: journalctl -u ${AGH_SERVICE}"
+}
 
-# ── nginx snippet ─────────────────────────────────────────────────────────────
-blue "Testing and applying nginx routes..."
-configure_routes 1
-green "nginx reloaded OK."
+check_doh() {
+    local doh_status
 
-# ── verify DoH end-to-end through nginx-side port ─────────────────────────────
-# RFC 8484 example query (www.example.com A) against the local AGH listener
-doh_status=$(curl -so /dev/null -w '%{http_code}' \
-    -H 'Accept: application/dns-message' \
-    "http://127.0.0.1:${agh_web_port}/dns-query?dns=AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB" || true)
-if [[ "$doh_status" == "200" ]]; then
-    green "DoH endpoint answers (HTTP 200)."
-else
-    red "DoH self-test returned HTTP ${doh_status} (expected 200) — check AdGuard Home logs."
-fi
+    # Send the RFC 8484 example query for www.example.com directly to AdGuard.
+    doh_status=$(curl -so /dev/null -w '%{http_code}' \
+        -H 'Accept: application/dns-message' \
+        "http://127.0.0.1:${agh_web_port}/dns-query?dns=AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB" || true)
 
-# ─────────────────────────────────────────────────────────────────────────────
-# RESULTS
-# ─────────────────────────────────────────────────────────────────────────────
-echo
-green "══════════════════════════════════════════════"
-green " AdGuard Home installed"
-green "══════════════════════════════════════════════"
-printf "\n  Admin UI:  https://%s/%s/\n" "$domain" "$agh_path"
-if [[ $new_credentials -eq 1 ]]; then
-    printf "  Login:     %s\n" "$agh_user"
-    printf "  Password:  %s\n" "$agh_pass"
+    if [[ "$doh_status" == "200" ]]; then
+        green "DoH endpoint answers (HTTP 200)."
+    else
+        red "DoH self-test returned HTTP ${doh_status} (expected 200) — check AdGuard Home logs."
+    fi
+}
+
+show_results() {
     echo
-    red   "  Save the password now — it is stored only as a bcrypt hash in ${AGH_YAML}."
-else
-    printf "  Login:     unchanged (existing credentials kept)\n"
-fi
-printf "\n  DNS-over-HTTPS for clients:\n"
-printf "    https://%s/dns-query\n" "$domain"
-echo
+    green "══════════════════════════════════════════════"
+    green " AdGuard Home installed"
+    green "══════════════════════════════════════════════"
+    printf "\n  Admin UI:  https://%s/%s/\n" "$domain" "$agh_path"
+    if [[ $new_credentials -eq 1 ]]; then
+        printf "  Login:     %s\n" "$agh_user"
+        printf "  Password:  %s\n" "$agh_pass"
+        echo
+        red   "  Save the password now — it is stored only as a bcrypt hash in ${AGH_YAML}."
+    else
+        printf "  Login:     unchanged (existing credentials kept)\n"
+    fi
+    printf "\n  DNS-over-HTTPS for clients:\n"
+    printf "    https://%s/dns-query\n" "$domain"
+    echo
+}
+
+main() {
+    local uninstall=""
+    local vhost domain hardened
+    local agh_path agh_web_port agh_dns_port
+    local new_credentials agh_user agh_pass
+
+    prepare_run "$@"
+
+    if [[ $uninstall == y ]]; then
+        uninstall_adguard
+        return
+    fi
+
+    [[ -f "$XUIDB" ]] || die "x-ui.db not found at $XUIDB — install 3x-ui first"
+    select_admin_path
+    select_ports
+    install_dependencies
+    install_adguard_binary
+    seed_config
+    start_service
+    wait_for_service
+
+    blue "Testing and applying nginx routes..."
+    configure_routes 1
+    green "nginx reloaded OK."
+    check_doh
+    show_results
+}
+
+main "$@"

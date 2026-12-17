@@ -9,10 +9,12 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 unset CDPATH ENV BASH_ENV XUI_DB_DSN XUI_DB_FOLDER XUI_DB_TYPE XUI_MAIN_FOLDER XUI_BIN_FOLDER XUI_PORT
 cd /
 
-readonly TARGET_VERSION=3.12.0
+# Managed files and recovery paths
 readonly GITHUB_RAW=https://raw.githubusercontent.com/kama91/3x-ui-pro/main
-readonly db=/etc/x-ui/x-ui.db app=/usr/local/x-ui
-readonly units=/etc/systemd/system ngx=/etc/nginx
+readonly db=/etc/x-ui/x-ui.db
+readonly app=/usr/local/x-ui
+readonly units=/etc/systemd/system
+readonly ngx=/etc/nginx
 readonly diag=/var/www/diagnostics
 readonly helper=/usr/local/lib/3x-ui-pro/mtr-backend.py
 readonly deploy_hook=/etc/letsencrypt/renewal-hooks/deploy/90-3x-ui-pro
@@ -22,28 +24,52 @@ readonly tg_vault=/var/backups/3x-ui-pro-tgproxy
 readonly clash_vault=/var/backups/3x-ui-pro-clash
 readonly credentials=/root/3x-ui-pro-credentials
 readonly tuning=/etc/sysctl.d/90-3x-ui-pro.conf
-stage='' offline='' arch='' tmp_file='' domain='' reality_domain=''
-mtr_backend_port='' ws_port='' trojan_port='' ws_path='' trojan_path='' xhttp_path=''
-packages=y uninstall=n bind_change=0 cron_change=0 armed=0
-declare -A src=() dst=() changes=() modes=()
+
+# Command-line options
+requested_version=latest
+local_archive=''
+packages=y
+uninstall=n
+domain=''
+reality_domain=''
+
+# The EXIT trap restores nginx first and removes panel files only after deployment begins.
+stage=''
+tmp_file=''
+rollback_scope=none
+
+# Values shared by database setup, nginx rendering and startup checks
+arch=''
+mtr_backend_port=''
+ws_port='' ws_path=''
+trojan_port='' trojan_path=''
+xhttp_path=''
+bind_change=0
+cron_change=0
+declare -A src=() dst=()
+declare -A changes=() modes=()
 declare -a active_ports=()
+
 log() { printf '%s\n' "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
 
 usage() {
     cat <<'HELP'
 bash x-ui-install.sh [-subdomain panel.example.com] [-reality_domain reality.example.com]
-                     [-install y|n] [-version 3.12.0] [--archive /absolute/path/to/release.tar.gz]
+                     [-install y|n] [-version latest] [--archive /absolute/path/to/release.tar.gz]
 bash x-ui-install.sh -uninstall y
 
 Fresh installation only. Use x-ui-migrate.sh for an existing server.
+The installer selects the latest stable 3x-ui release from GitHub.
+-version accepts latest or an explicit version that must match the latest release.
+--archive uses a local copy of that release and verifies its SHA-256 against GitHub.
 -install n skips package installation. Assets and certificates still require Internet access.
 -ONLY_CF_IP_ALLOW n is accepted for compatibility. Cloudflare-only access is unsupported.
 -uninstall y deletes the managed panel, database, nginx routes and site files.
 HELP
 }
 
-arguments() {
+parse_arguments() {
     local count=$#
     while (( $# )); do
         case "$1" in
@@ -54,8 +80,8 @@ arguments() {
             -subdomain) domain=${2,,} ;;
             -reality_domain) reality_domain=${2,,} ;;
             -install) packages=$2 ;;
-            -version) [[ ${2#v} == "$TARGET_VERSION" ]] || die "Only 3x-ui v$TARGET_VERSION is supported." ;;
-            --archive) offline=$2 ;;
+            -version) requested_version=${2#v} ;;
+            --archive) local_archive=$2 ;;
             -uninstall) uninstall=$2 ;;
             -ONLY_CF_IP_ALLOW) [[ $2 == n ]] || die 'Cloudflare-only access is unsupported.' ;;
             *) die 'Unknown option. See --help.' ;;
@@ -64,10 +90,13 @@ arguments() {
     done
     [[ $packages =~ ^[yn]$ && $uninstall =~ ^[yn]$ ]] || die 'Expected y or n.'
     [[ $uninstall == n || $count == 2 ]] || die 'Run -uninstall y separately.'
-    [[ -z $offline || ( $offline == /* && -s $offline && -f $offline && ! -L $offline ) ]] ||
-        die 'Provide an absolute path to a local 3x-ui archive.'
+    if [[ -n $local_archive ]]; then
+        [[ $local_archive == /* && -s $local_archive && -f $local_archive && ! -L $local_archive ]] ||
+            die 'Provide an absolute path to a local 3x-ui archive.'
+    fi
 }
 
+# File checks and atomic writes
 # BEGIN shared quiet plain private_dir plan_file put_file ensure_space check_addon_state
 quiet() {
     local label=$1
@@ -127,7 +156,8 @@ check_addon_state() {
 }
 # END shared
 
-# BEGIN shared release_arch stage_release plan_release
+# Release selection, verification and extraction
+# BEGIN shared release_arch resolve_release fetch_release_archive extract_release_archive verify_release_files stage_release plan_release
 release_arch() {
     local machine
     machine=$(uname -m) || die 'Could not determine the CPU architecture.'
@@ -138,41 +168,63 @@ release_arch() {
     esac
 }
 
-stage_release() {
-    local -x LC_ALL=C TAR_OPTIONS=
-    local expected work archive url digest mode size name key
-    local count=0 total=0
-    local -A seen=()
+resolve_release() {
+    local metadata tag checksum
+    # Resolve the tag and compressed archive digest from the same API response.
+    # A release published during the download must not change the selected asset.
+    curl -q --fail --silent --show-error --proto '=https' --connect-timeout 15 \
+        --max-time 45 --max-filesize 2097152 --retry 2 \
+        -H 'Accept: application/vnd.github+json' --output "$stage/release.json" \
+        'https://api.github.com/repos/MHSanaei/3x-ui/releases/latest' ||
+        die 'Could not look up the latest stable 3x-ui release on GitHub.'
+    metadata=$(jq -esr --arg file "x-ui-linux-$arch.tar.gz" '
+        select(length == 1) | .[0] |
+        select(.draft == false and .prerelease == false) |
+        .tag_name as $tag |
+        [.assets[] | select(.name == $file)] |
+        select(length == 1) | .[0] | select(.state == "uploaded") |
+        [$tag, .digest] | @tsv
+    ' "$stage/release.json") || die "No unique stable 3x-ui archive found for $arch."
+    IFS=$'\t' read -r tag checksum <<<"$metadata"
+    [[ $tag =~ ^v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}$ &&
+       $checksum =~ ^sha256:[0-9a-f]{64}$ ]] ||
+        die "Invalid 3x-ui release tag or missing SHA-256 checksum for $arch."
+    TARGET_VERSION=${tag#v}
+    RELEASE_SHA256=${checksum#sha256:}
+    printf '%s\n' 3.12.0 "$TARGET_VERSION" | sort -VC ||
+        die 'The latest release predates the required 3x-ui features.'
+    readonly TARGET_VERSION RELEASE_SHA256
+}
 
-    # GitHub digests for the .tar.gz assets, not the .sha256 sidecars.
-    # https://github.com/MHSanaei/3x-ui/releases/expanded_assets/v3.12.0
-    case "$arch" in
-        amd64) expected=1ec662ba9339c97e827e8f6ddf6f3487421203dc95151bb587f68399416bafd2 ;;
-        arm64) expected=0c86dbb958849a92f0c80203267b74055cb1783066fba5570784ab30b82d10c3 ;;
-        *) die "No verified checksum is available for $arch." ;;
-    esac
+fetch_release_archive() {
+    local archive=$1 url digest
+    local max_bytes=$((128 * 1024 * 1024))
 
-    [[ $stage == /* && $stage != / && -d $stage && ! -L $stage &&
-       $(stat -c '%u:%a' -- "$stage") == 0:700 ]] || die 'The staging directory must be owned by root with permissions 0700.'
-    [[ ! -e $stage/x-ui && ! -L $stage/x-ui ]] || die 'The 3x-ui release directory already exists.'
-    work=$(mktemp -d -- "$stage/.release.XXXXXXXX") || die 'Could not create the release directory.'
-    archive="$work/release.tar.gz"
-    url="https://github.com/MHSanaei/3x-ui/releases/download/v$TARGET_VERSION/x-ui-linux-$arch.tar.gz"
-
-    # Verify a private snapshot so the local file cannot change between checks.
-    if [[ -n ${offline:-} ]]; then
-        [[ $offline == /* && -f $offline && ! -L $offline ]] || die 'Provide an absolute path to a regular archive file.'
-        [[ $(stat -c '%s' -- "$offline") -le 134217728 ]] || die 'The 3x-ui archive exceeds the size limit.'
-        cp -- "$offline" "$archive" || die 'Could not copy the local 3x-ui archive.'
+    # Hash a private copy so a local archive cannot change after verification.
+    if [[ -n $local_archive ]]; then
+        [[ $local_archive == /* && -f $local_archive && ! -L $local_archive ]] ||
+            die 'Provide an absolute path to a regular archive file.'
+        [[ $(stat -c '%s' -- "$local_archive") -le $max_bytes ]] ||
+            die 'The 3x-ui archive exceeds the size limit.'
+        cp -- "$local_archive" "$archive" || die 'Could not copy the local 3x-ui archive.'
     else
+        url="https://github.com/MHSanaei/3x-ui/releases/download/v$TARGET_VERSION/x-ui-linux-$arch.tar.gz"
         log "Downloading 3x-ui v$TARGET_VERSION for $arch."
         curl -q --fail --silent --show-error --location --max-redirs 5 \
             --proto '=https' --proto-redir '=https' --connect-timeout 15 \
-            --max-time 300 --max-filesize 134217728 --retry 2 \
+            --max-time 300 --max-filesize "$max_bytes" --retry 2 \
             --output "$archive" "$url" || die 'Could not download the 3x-ui release.'
     fi
+
     digest=$(sha256sum < "$archive") || die 'Could not calculate the SHA-256 checksum of the 3x-ui archive.'
-    [[ ${digest%% *} == "$expected" ]] || die "SHA-256 checksum mismatch for the 3x-ui v$TARGET_VERSION archive ($arch)."
+    [[ ${digest%% *} == "$RELEASE_SHA256" ]] ||
+        die "SHA-256 checksum mismatch for the 3x-ui v$TARGET_VERSION archive ($arch)."
+}
+
+extract_release_archive() {
+    local archive=$1 work=$2 mode size name key
+    local count=0 total=0 max_files=512 max_bytes=$((512 * 1024 * 1024))
+    local -A permissions=()
 
     # GNU tar's escaped listing makes names with control characters fail the allowlist.
     tar --list --gzip --verbose --numeric-owner --quoting-style=escape \
@@ -181,28 +233,67 @@ stage_release() {
         [[ $name =~ ^x-ui(/[-A-Za-z0-9._]+)*/?$ &&
            /$name/ != */../* && /$name/ != */./* ]] || die 'Invalid path in the 3x-ui archive.'
         key=${name%/}
-        [[ -z ${seen[$key]+set} ]] || die 'Duplicate path in the 3x-ui archive.'
+        [[ -z ${permissions[$key]+set} ]] || die 'Duplicate path in the 3x-ui archive.'
         case ${mode:0:1} in
-            d) seen[$key]=755 ;;
-            -) seen[$key]=644 ;;
+            d) permissions[$key]=755 ;;
+            -) permissions[$key]=644 ;;
             *) die 'The 3x-ui archive must not contain links or special files.' ;;
         esac
         [[ $size =~ ^[0-9]{1,9}$ ]] || die 'Invalid file size in the 3x-ui archive.'
         count=$((count + 1))
         total=$((total + 10#$size))
-        (( count <= 512 && total <= 536870912 )) || die 'The 3x-ui archive exceeds the file count or extracted size limit.'
+        (( count <= max_files && total <= max_bytes )) ||
+            die 'The 3x-ui archive exceeds the file count or extracted size limit.'
     done < "$work/list"
 
     tar --extract --gzip --no-same-owner --no-same-permissions --keep-old-files \
         --file="$archive" --directory="$work" || die 'Could not extract the 3x-ui release.'
-    for key in "${!seen[@]}"; do
-        chmod "${seen[$key]}" -- "$work/$key" || die 'Could not set permissions on the 3x-ui files.'
+    for key in "${!permissions[@]}"; do
+        chmod "${permissions[$key]}" -- "$work/$key" || die 'Could not set permissions on the 3x-ui files.'
     done
-    for name in x-ui x-ui.sh x-ui.service.debian "bin/xray-linux-$arch" "bin/mtg-linux-$arch" bin/geoip.dat bin/geosite.dat; do
-        [[ -f $work/x-ui/$name && -s $work/x-ui/$name ]] || die "The release is missing a required file or the file is empty: $name"
+}
+
+verify_release_files() {
+    local directory=$1 name version
+    local unit="$directory/x-ui.service.debian"
+    local -a required=(
+        x-ui x-ui.sh x-ui.service.debian
+        "bin/xray-linux-$arch" "bin/mtg-linux-$arch"
+        bin/geoip.dat bin/geosite.dat
+    )
+
+    for name in "${required[@]}"; do
+        [[ -f $directory/$name && -s $directory/$name ]] ||
+            die "The release is missing a required file or the file is empty: $name"
     done
-    chmod 755 -- "$work/x-ui/x-ui" "$work/x-ui/x-ui.sh" \
-        "$work/x-ui/bin/xray-linux-$arch" "$work/x-ui/bin/mtg-linux-$arch" || die 'Could not prepare the 3x-ui executables.'
+    chmod 755 -- "$directory/x-ui" "$directory/x-ui.sh" \
+        "$directory/bin/xray-linux-$arch" "$directory/bin/mtg-linux-$arch" ||
+        die 'Could not prepare the 3x-ui executables.'
+
+    grep -Fxq 'ExecStart=/usr/local/x-ui/x-ui' "$unit" &&
+        grep -Eq '^WorkingDirectory=/usr/local/x-ui/?$' "$unit" ||
+        die 'The release uses an incompatible systemd service layout.'
+    version=$(cd "$directory" && timeout 15 ./x-ui -v 2>/dev/null) ||
+        die 'Could not determine the version of the staged 3x-ui executable.'
+    [[ $version =~ ^(x-ui[[:blank:]]+)?v?([0-9]+\.[0-9]+\.[0-9]+)$ && ${BASH_REMATCH[2]} == "$TARGET_VERSION" ]] ||
+        die 'The 3x-ui executable does not match the selected release tag.'
+}
+
+stage_release() {
+    local -x LC_ALL=C TAR_OPTIONS=
+    local work archive
+
+    [[ $stage == /* && $stage != / && -d $stage && ! -L $stage &&
+       $(stat -c '%u:%a' -- "$stage") == 0:700 ]] ||
+        die 'The staging directory must be owned by root with permissions 0700.'
+    [[ ! -e $stage/x-ui && ! -L $stage/x-ui ]] || die 'The 3x-ui release directory already exists.'
+    work=$(mktemp -d -- "$stage/.release.XXXXXXXX") || die 'Could not create the release directory.'
+    archive="$work/release.tar.gz"
+
+    fetch_release_archive "$archive"
+    extract_release_archive "$archive" "$work"
+    verify_release_files "$work/x-ui"
+
     mv -T -- "$work/x-ui" "$stage/x-ui" || die 'Could not prepare the 3x-ui release directory.'
     rm -f -- "$archive" "$work/list"
     rmdir -- "$work"
@@ -225,7 +316,7 @@ plan_release() {
     plan_file /usr/bin/x-ui "$stage/x-ui/x-ui.sh" 755
     plan_file "$app/x-ui.service.debian" "$stage/x-ui/x-ui.service.debian" 644
     plan_file "$units/x-ui.service" "$stage/x-ui/x-ui.service.debian" 644
-    # v3.12.0 already grants the default writable directories in the unit.
+    # The packaged unit grants the default writable directories.
     # Preserve /etc/default/x-ui and every local administrator override.
     dropin="$units/x-ui.service.d/10-xui-sandbox.conf"
     if [[ ! -e $dropin ]]; then
@@ -235,6 +326,7 @@ plan_release() {
 }
 # END shared
 
+# Panel settings and transport validation
 # BEGIN shared _upgrade_db_read _upgrade_db_check _upgrade_db_domain _upgrade_db_port _upgrade_db_inventory _upgrade_db_project inspect_database check_public_hosts check_xray_template
 _upgrade_db_read() {
     sqlite3 -batch -bail -init /dev/null -readonly -noheader \
@@ -322,8 +414,11 @@ _upgrade_db_project() {
 }
 
 inspect_database() {
-    local LC_ALL=C inventory kind first second listen route value port id
+    local LC_ALL=C inventory kind key_or_port value_or_status listen route id
+    local inbound_port enabled port value
     local -A cfg=() used=([80]=1 [443]=1 [7443]=1 [8443]=1 [9443]=1)
+
+    # These settings are shared by the nginx renderer and the health checks.
     declare -g domain reality_domain panel_port sub_port panel_path sub_path json_path
     declare -g web_cert web_key sub_cert sub_key web_listen sub_listen extra_count
     declare -ga routes=() xhttp=() managed_tcp_ports=() enabled_tcp_ports=()
@@ -335,51 +430,63 @@ inspect_database() {
     _upgrade_db_check "$1"
     inventory=$(_upgrade_db_inventory "$1") || die 'Could not reliably identify the 3x-ui settings and Xray routes.'
 
-    # Keep disabled managed transports for later activation. Only enabled
-    # TCP listeners are expected to be present in the post-upgrade check.
-    while IFS='|' read -r kind first second listen route id; do
+    # The inventory contains settings, unrelated inbounds and managed transports.
+    while IFS='|' read -r kind key_or_port value_or_status listen route id; do
         case "$kind" in
             setting)
-                [[ -z ${cfg[$first]+present} ]] || die "Duplicate 3x-ui setting: $first"
-                cfg[$first]=$second
-                continue ;;
+                [[ -z ${cfg[$key_or_port]+present} ]] || die "Duplicate 3x-ui setting: $key_or_port"
+                cfg[$key_or_port]=$value_or_status
+                continue
+                ;;
             extra)
                 extra_count=$((extra_count + 1))
-                continue ;;
+                continue
+                ;;
+        esac
+
+        inbound_port=$key_or_port
+        enabled=$value_or_status
+        case "$kind" in
             reality)
                 [[ -z $reality_domain ]] && _upgrade_db_domain "$route" \
                     || die 'Expected a single REALITY domain on the standard inbound.'
                 reality_domain=${route,,}
-                reality_enabled=$second ;;
+                reality_enabled=$enabled
+                ;;
             xhttp)
                 [[ ${#xhttp[@]} == 0 && $route =~ ^/[A-Za-z0-9_-]{1,255}$ &&
                    $listen =~ ^/dev/shm/uds2023\.sock(,[0-7]{3,4})?$ ]] \
                     || die 'Unsupported XHTTP path or socket.'
-                [[ $second =~ ^[01]$ ]] || die 'Unknown XHTTP status.'
-                enabled_xhttp=$second
+                [[ $enabled =~ ^[01]$ ]] || die 'Unknown XHTTP status.'
+                enabled_xhttp=$enabled
                 xhttp+=("$route /dev/shm/uds2023.sock")
-                continue ;;
+                continue
+                ;;
             ws|grpc)
-                _upgrade_db_port "$first" && (( first >= 10000 && first <= 59151 )) ||
+                _upgrade_db_port "$inbound_port" && (( inbound_port >= 10000 && inbound_port <= 59151 )) ||
                     die 'The WS/gRPC port is outside the range generated by x-ui-install.sh.'
-                [[ $route =~ ^/$first/[a-zA-Z0-9_-]{1,255}$ && -z ${used[$first]+present} ]] \
+                [[ $route =~ ^/$inbound_port/[a-zA-Z0-9_-]{1,255}$ && -z ${used[$inbound_port]+present} ]] \
                     || die 'Port conflict or nonstandard WS/gRPC path.'
-                used[$first]=1
-                routes+=("$kind $first $route") ;;
+                used[$inbound_port]=1
+                routes+=("$kind $inbound_port $route")
+                ;;
             *) die 'Invalid 3x-ui inventory format.' ;;
         esac
-        [[ $id =~ ^[1-9][0-9]{0,14}$ && $second =~ ^[01]$ &&
+
+        # Only enabled TCP listeners must be reachable after activation.
+        [[ $id =~ ^[1-9][0-9]{0,14}$ && $enabled =~ ^[01]$ &&
            ( -z $listen || $listen == 127.0.0.1 || $listen == 0.0.0.0 || $listen == :: ) ]] \
             || die 'Unsupported address or status for an Xray inbound.'
         [[ -z ${owned_transports[$kind]+present} ]] ||
             die 'Multiple local inbounds match one installer transport. Review their bindings manually.'
         owned_transports[$kind]=$id
         managed_ids+=("$id")
-        managed_tcp_ports+=("$first")
+        managed_tcp_ports+=("$inbound_port")
         if [[ $listen != 127.0.0.1 ]]; then bind_change=1; fi
-        if [[ $second == 1 ]]; then enabled_tcp_ports+=("$first"); fi
+        if [[ $enabled == 1 ]]; then enabled_tcp_ports+=("$inbound_port"); fi
     done <<< "$inventory"
 
+    # Validate panel and subscription ports against the reserved and inbound ports.
     panel_port=${cfg[webPort]-}
     sub_port=${cfg[subPort]-}
     for port in "$panel_port" "$sub_port"; do
@@ -387,6 +494,8 @@ inspect_database() {
         used[$port]=1
     done
     [[ ${cfg[subEnable]-true} == true ]] || die '3x-ui subscriptions are disabled.'
+
+    # Each public path must select exactly one route.
     [[ ${cfg[webBasePath]-} =~ ^/?([a-zA-Z0-9_-]{1,255})/?$ ]] || die 'Nonstandard 3x-ui panel path.'
     panel_path=${BASH_REMATCH[1]}
     [[ ${cfg[subPath]-} =~ ^/?([a-zA-Z0-9_-]{1,255})/?$ ]] || die 'Nonstandard subscription path.'
@@ -414,9 +523,13 @@ inspect_database() {
     web_listen=${cfg[webListen]-}
     sub_listen=${cfg[subListen]-}
     for listen in "$web_listen" "$sub_listen"; do
-        case $listen in ''|127.0.0.1|0.0.0.0|::) ;; *) die 'The panel or subscription listen address is incompatible with local nginx.' ;; esac
+        case $listen in
+            ''|127.0.0.1|0.0.0.0|::) ;;
+            *) die 'The panel or subscription listen address is incompatible with local nginx.' ;;
+        esac
         if [[ $listen != 127.0.0.1 ]]; then bind_change=1; fi
     done
+
     web_cert=${cfg[webCertFile]-}
     web_key=${cfg[webKeyFile]-}
     sub_cert=${cfg[subCertFile]-}
@@ -488,6 +601,7 @@ SQL
 }
 # END shared
 
+# nginx templates and configuration validation
 # BEGIN shared _nginx_maps _nginx_limit_zones _nginx_stream _nginx_http80 _nginx_headers _nginx_tls _nginx_panel _nginx_reality _nginx_subscriptions _nginx_transports _nginx_shared _nginx_render_files test_nginx_candidate
 _nginx_maps() {
     cat <<EOF
@@ -961,6 +1075,7 @@ test_nginx_candidate() {
 }
 # END shared
 
+# Diagnostics and certificate renewal
 # BEGIN shared render_diagnostics read_cron prepare_deploy_hook append_renewal_jobs check_cron_unchanged
 render_diagnostics() {
     local html=$1 backend=$2 checksum
@@ -1064,6 +1179,7 @@ check_cron_unchanged() {
 }
 # END shared
 
+# Firewall and service checks
 # BEGIN shared check_firewall loopback_only reject_ready rejected_tls check_stream local_status mtr_ready backends_ready frontend_ready check_clash wait_ready
 check_firewall() {
     local result
@@ -1240,6 +1356,7 @@ wait_ready() {
 }
 # END shared
 
+# Fresh server preparation
 read_domains() {
     local name
     if [[ -z $domain ]]; then read -rp 'Panel domain: ' domain; fi
@@ -1330,7 +1447,7 @@ install_packages() {
                 python3 python3-bcrypt mtr-tiny openssl cron iproute2 util-linux procps tar gzip tzdata
         )
     fi
-    for cmd in nginx systemctl ss sqlite3 jq flock curl openssl sha256sum tar gzip stat cmp \
+    for cmd in nginx systemctl ss sqlite3 jq flock curl openssl sort sha256sum tar gzip stat cmp \
                dpkg install realpath sed awk mktemp timeout ufw crontab certbot python3 mtr \
                useradd truncate getent sysctl; do
         command -v "$cmd" >/dev/null || die "Missing dependency: $cmd"
@@ -1372,6 +1489,7 @@ new_settings() {
     sub_key=$web_key
 }
 
+# Panel database and default inbounds
 configure_xui_db() {
     local directory=${db%/*} path
     [[ $db == /*/x-ui.db && ! -L $directory ]] || die 'Invalid 3x-ui database path.'
@@ -1606,6 +1724,7 @@ EOF
     plan_file "$units/mtr-backend.service" "$stage/mtr-backend.service" 644
 }
 
+# Public HTTP challenge and certificate issuance
 prepare_webroot() {
     local path agh_path=''
     install -d -m 755 /var/www/html "$ngx/stream-enabled"
@@ -1624,7 +1743,7 @@ EOF
     if [[ -L $ngx/sites-enabled/default ]]; then
         readlink "$ngx/sites-enabled/default" >"$stage/default"
     fi
-    armed=1
+    rollback_scope=nginx
     put_file "$stage/nginx.conf" "$ngx/nginx.conf" 644
     if [[ -s $stage/default ]]; then unlink "$ngx/sites-enabled/default"; fi
     for path in maps http80; do
@@ -1693,8 +1812,7 @@ deploy_files() {
     done
 }
 
-activate() {
-    local name
+prepare_panel_routes() {
     configure_xui_db
     inspect_database "$db"
     (( !bind_change && reality_enabled && !enabled_xhttp && !extra_count && ${#enabled_tcp_ports[@]} == 3 )) ||
@@ -1704,22 +1822,34 @@ activate() {
     active_ports=("${enabled_tcp_ports[@]}")
     render_fresh_nginx "$legacy_diag"
     test_nginx_candidate
+}
 
-    systemctl daemon-reload
-    systemctl enable --now x-ui mtr-backend cron
-    wait_ready backends_ready 'The panel, subscriptions, Xray or diagnostics service did not start.'
+enable_panel_routes() {
+    local name
     for name in panel reality shared stream; do
         put_file "${dst[$name]}" "${src[$name]}" 640
     done
-    for name in panel reality; do ln -s "${src[$name]}" "$ngx/sites-enabled/"; done
+    for name in panel reality; do
+        ln -s "${src[$name]}" "$ngx/sites-enabled/"
+    done
     quiet 'The installed nginx configuration failed validation.' nginx -t
     systemctl restart nginx
+}
+
+activate_installation() {
+    prepare_panel_routes
+    systemctl daemon-reload
+    systemctl enable --now x-ui mtr-backend cron
+    wait_ready backends_ready 'The panel, subscriptions, Xray or diagnostics service did not start.'
+
+    enable_panel_routes
     wait_ready frontend_ready 'Could not verify the public TLS routes, subscriptions or diagnostics access restrictions.'
     check_stream
     check_clash
     check_public_hosts "$db"
     sleep 2
     backends_ready && frontend_ready || die 'The services failed the follow-up check.'
+
     check_cron_unchanged
     crontab "$stage/cron.after"
 }
@@ -1741,6 +1871,7 @@ EOF
         log 'Some network tuning options are unavailable on this kernel. Review the sysctl drop-in.'
 }
 
+# Uninstall and cleanup after an interrupted installation
 remove_sites() {
     local name link
     for name in panel reality maps http80; do
@@ -1798,7 +1929,7 @@ cleanup() {
     trap '' HUP INT TERM
     set +e
     if [[ -n $tmp_file ]]; then rm -f -- "$tmp_file"; fi
-    if (( armed )); then
+    if [[ $rollback_scope != none ]]; then
         log 'Installation failed. Restoring nginx and removing the incomplete installation.'
         remove_sites
         if [[ -s $stage/default && ! -L $ngx/sites-enabled/default ]]; then
@@ -1809,7 +1940,9 @@ cleanup() {
             log "Check nginx manually. The original configuration is in $stage/nginx.original."
             stage=
         fi
-        if (( armed >= 2 )) && ! remove_panel; then log 'Review the remaining panel files manually.'; fi
+        if [[ $rollback_scope == installation ]] && ! remove_panel; then
+            log 'Review the remaining panel files manually.'
+        fi
         log 'Packages, UFW rules and issued certificates were retained.'
     fi
     if [[ $stage =~ ^/var/lib/3x-ui-pro-install\.[A-Za-z0-9]{8}$ ]]; then
@@ -1828,47 +1961,68 @@ show_results() {
     fi
 }
 
-main() {
-    arguments "$@"
+# Command dispatch
+prepare_run() {
     (( EUID == 0 )) || die 'Root privileges are required.'
     [[ ! -L /run/3x-ui-pro-update.lock ]] || die 'Unexpected symbolic link for the lock file.'
     exec 9>/run/3x-ui-pro-update.lock
     flock -n 9 || die 'Another installation, upgrade or renewal is in progress.'
     require_absent "$marker"
     check_addon_state
+
     stage=$(mktemp -d -- /var/lib/3x-ui-pro-install.XXXXXXXX)
     private_dir "$stage"
     trap cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
-    if [[ $uninstall == y ]]; then
-        uninstall_xui
-        return
-    fi
+}
 
+prepare_installation() {
     require_absent /etc/x-ui "$app" /usr/bin/x-ui
     read_domains
     nginx_paths
     check_fresh_host
     ensure_space "$stage" 786432
     ensure_space /usr/local 262144
+
+    # Package installation may create nginx sites or service units.
     install_packages
     check_fresh_host
+
+    resolve_release
+    [[ $requested_version == latest || $requested_version == "$TARGET_VERSION" ]] ||
+        die "This installer selects the latest stable release (v$TARGET_VERSION). Omit -version to continue."
     new_settings
     plan_release
     prepare_assets
     managed_tcp_ports=(8443 "$ws_port" "$trojan_port")
+}
+
+install_panel() {
+    rollback_scope=installation
+    deploy_files
+    printf 'Panel: https://%s/%s/\nUsername: %s\nPassword: %s\nDiagnostics: https://%s/%s/diag/\n' \
+        "$domain" "$panel_path" "$config_username" "$config_password" "$domain" "$panel_path" >"$stage/credentials"
+    activate_installation
+    rollback_scope=none
+}
+
+main() {
+    parse_arguments "$@"
+    prepare_run
+
+    if [[ $uninstall == y ]]; then
+        uninstall_xui
+        return
+    fi
+
+    prepare_installation
     configure_firewall
     check_firewall
     prepare_webroot
     issue_certificates
-    armed=2
-    deploy_files
-    printf 'Panel: https://%s/%s/\nUsername: %s\nPassword: %s\nDiagnostics: https://%s/%s/diag/\n' \
-        "$domain" "$panel_path" "$config_username" "$config_password" "$domain" "$panel_path" >"$stage/credentials"
-    activate
-    armed=0
+    install_panel
     show_results
     tune_system
 }

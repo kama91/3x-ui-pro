@@ -9,15 +9,27 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 unset CDPATH BASH_ENV ENV token SSLKEYLOGFILE
 cd /
 
-readonly db=/etc/x-ui/x-ui.db app=/usr/local/x-ui/x-ui
-readonly stream=/etc/nginx/stream-enabled/stream.conf main=/etc/nginx/nginx.conf
+readonly db=/etc/x-ui/x-ui.db
+readonly app=/usr/local/x-ui/x-ui
+readonly main=/etc/nginx/nginx.conf
+readonly stream=/etc/nginx/stream-enabled/stream.conf
 readonly vault=/var/backups/3x-ui-pro-tgproxy
+
 mode=${1:---check}
-work='' tmp='' snapshot='' domain='' reality='' sni='' webport='' base='' mtg='' token=''
-port='' fallback='' email='' remark='' digest='' iid='' cid='' armed=0 adding=0
+work='' tmp='' snapshot=''
+domain='' reality='' sni=''
+webport='' base='' token=''
+mtg='' port='' fallback=''
+email='' remark='' digest='' iid='' cid=''
+
+# Only the initial installation can trigger automatic rollback. A new client
+# may already exist after a failed request, so cleanup only warns about it.
+armed=0
+adding=0
 
 log() { printf '%s\n' "$*" >&2; }
 fail() { log "ERROR: $*"; exit 1; }
+
 usage() {
     cat <<'HELP'
 sudo bash x-ui-tgproxy.sh [--check | --apply | --rollback]
@@ -25,7 +37,7 @@ sudo bash x-ui-tgproxy.sh --add-client NAME
 sudo bash x-ui-tgproxy.sh --list-clients
 sudo bash x-ui-tgproxy.sh --show-link [ID]
 
---check      Inspect 3x-ui v3.12.0, MTG and nginx. Test the proposed stream
+--check      Inspect 3x-ui, MTG and nginx. Test the proposed stream
              configuration, or check an existing installation. Default.
 --apply      Back up the database and nginx stream, add a dedicated client,
              inbound and public host via the panel API, then reload nginx.
@@ -80,8 +92,10 @@ layout() {
     local f version pid uri arch
     for f in "$app" "$db" "$main" "$stream"; do regular "$f"; done
     version=$("$app" -v 2>/dev/null) || fail 'Cannot determine the panel version.'
-    [[ $version =~ ^(x-ui[[:space:]]+)?v?3\.12\.0$ ]] ||
-        fail 'Expected official 3x-ui v3.12.0. Use x-ui-migrate.sh first on an older installation.'
+    [[ $version =~ ^(x-ui[[:blank:]]+)?v?((0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2})$ ]] ||
+        fail 'Expected a stable 3x-ui version in major.minor.patch format.'
+    printf '%s\n' 3.12.0 "${BASH_REMATCH[2]}" | sort -VC ||
+        fail 'This add-on requires 3x-ui v3.12.0 or later. Run x-ui-migrate.sh first.'
     pid=$(systemctl show -p MainPID --value x-ui)
     [[ $pid =~ ^[1-9][0-9]*$ && $(readlink "/proc/$pid/exe") == "$app" ]] ||
         fail 'Expected the standard running x-ui service.'
@@ -169,6 +183,8 @@ panel_ready() {
     [[ $code =~ ^(200|30[1278])$ ]]
 }
 
+# nginx routing and listener checks
+
 # Accept the installer and both known updater layouts. The digest covers every
 # active line after masking only the two exact, validated DNS names.
 render_stream() {
@@ -239,7 +255,8 @@ mtg_ready() {
     [[ $(readlink "/proc/$pid/exe") == "$mtg" && -f $toml && ! -L $toml ]] || return 1
     grep -Fxq 'proxy-protocol-listener = true' "$toml" &&
         grep -Fxq "bind-to = \"127.0.0.1:$port\"" "$toml" &&
-        grep -Fxq 'host = "127.0.0.1"' "$toml" && grep -Fxq "port = $fallback" "$toml" || return 1
+        grep -Fxq 'host = "127.0.0.1"' "$toml" &&
+        grep -Fxq "port = $fallback" "$toml" || return 1
     mtg_clients_match "$toml"
 }
 
@@ -269,24 +286,35 @@ reload_stream() {
     fail 'The nginx workers did not load the expected configuration.'
 }
 
-plan() {
-    local p occupied
-    [[ $(sql "SELECT count(*) FROM inbounds WHERE protocol='mtproto' AND node_id IS NULL;") == 0 ]] ||
-        fail 'An unmanaged local MTProto inbound already exists. Review it in the panel.'
+choose_ports() {
+    local candidate reject_port occupied
+    # Each route needs adjacent ports for MTG and the nginx reject listener.
     occupied=$(sql "SELECT port FROM inbounds WHERE node_id IS NULL UNION SELECT value FROM settings WHERE key IN ('webPort','subPort');")
-    for ((p=10443; p<10543; p+=2)); do
-        if grep -Fxq -e "$p" -e "$((p+1))" <<<"$occupied"; then continue; fi
-        if ! port_free "$p" || ! port_free "$((p+1))"; then continue; fi
-        port=$p
-        fallback=$((p+1))
-        break
+    for ((candidate=10443; candidate<10543; candidate+=2)); do
+        reject_port=$((candidate + 1))
+        if grep -Fxq -e "$candidate" -e "$reject_port" <<<"$occupied"; then
+            continue
+        fi
+        if port_free "$candidate" && port_free "$reject_port"; then
+            port=$candidate
+            fallback=$reject_port
+            break
+        fi
     done
     [[ -n $port ]] || fail 'No free pair of loopback ports was found.'
+}
+
+plan() {
+    [[ $(sql "SELECT count(*) FROM inbounds WHERE protocol='mtproto' AND node_id IS NULL;") == 0 ]] ||
+        fail 'An unmanaged local MTProto inbound already exists. Review it in the panel.'
+    choose_ports
     render_stream
     test_stream "$work/after"
     log "Public endpoint: $domain:443. MTProto SNI: $sni."
     log "Local MTG port: $port. Local reject port: $fallback."
 }
+
+# Initial client and inbound
 
 secret_hash() { sha256sum | cut -d' ' -f1; }
 
@@ -328,6 +356,8 @@ prepare_records() {
     [[ $(sql "SELECT count(*) FROM inbounds WHERE remark='$remark';") == 0 ]] ||
         fail 'The generated client name is already in use.'
 }
+
+# Installation snapshot and ownership checks
 
 backup() {
     if [[ ! -e $vault ]]; then mkdir -m 700 -- "$vault"; fi
@@ -489,6 +519,8 @@ match_records() {
         fail 'Managed records were edited. Review them in the panel before continuing.'
 }
 
+# Client membership, secrets and Telegram links
+
 verify_link() {
     api "clients/links/${1:-$email}"
     jq -e --arg d "$domain" --rawfile key "$work/secret" '
@@ -590,14 +622,18 @@ add_client() {
     authenticate
     inspect_clients
     cmp -s "$work/clients" "$work/previous" || fail 'Client memberships changed during authentication.'
+
     upgrade_digest
     prepare_client "$name"
     jq -n --slurpfile client "$work/client" --argjson iid "$iid" \
         '{client:$client[0],inboundIds:[$iid]}' >"$work/add-client"
     validate_transport complete
     cmp -s "$stream" "$snapshot/after" || fail 'The nginx stream changed before client creation.'
+
     adding=1
     api clients/add "$work/add-client"
+
+    # Confirm that this request added exactly one client and kept every existing membership.
     inspect_clients
     id=$(jq -er --slurpfile old "$work/previous" --slurpfile new "$work/client" '
         ($new[0]) as $c |
@@ -617,6 +653,8 @@ add_client() {
     log "MTProto client added. Show its private links with --show-link $id"
 }
 
+# Proxy installation and rollback
+
 create_proxy() {
     # A timed-out POST can still commit. Keep a durable marker until we
     # have observed both records and recorded their permanent IDs.
@@ -630,10 +668,12 @@ create_proxy() {
     validate_rows partial
     save_ids
     rm -f -- "$snapshot/creating"
+
     jq -n --argjson id "$iid" --arg d "$domain" --arg r "$remark" \
         '{inboundIds:[$id],hosts:[$d],port:443,security:"same",remark:$r}' >"$work/host"
     api hosts/add "$work/host"
     validate_rows complete
+
     fingerprint >"$work/records"
     put "$work/records" "$snapshot/records"
     upgrade_digest
@@ -676,13 +716,7 @@ remove_proxy() {
     fi
 }
 
-rollback() {
-    local changed=0
-    if cmp -s "$stream" "$snapshot/after"; then
-        changed=1
-    elif ! cmp -s "$stream" "$snapshot/before"; then
-        fail 'nginx was edited independently. Refusing to overwrite the stream.'
-    fi
+check_rollback_records() {
     identify
     if [[ -e $snapshot/creating && -z $iid && -z $cid && $mode != --rollback ]]; then
         fail 'The inbound POST result is unknown. Wait for the panel to finish, then use --rollback to recheck.'
@@ -695,16 +729,33 @@ rollback() {
     if [[ ! -e $snapshot/pending ]]; then
         [[ -n $iid && -n $cid && -e $snapshot/records ]] || fail 'Managed records are missing.'
     fi
-    if [[ -n $iid && ! -e $snapshot/ids ]]; then save_ids; fi
+    if [[ -n $iid && ! -e $snapshot/ids ]]; then
+        save_ids
+    fi
+}
+
+rollback() {
+    local changed=0
+    if cmp -s "$stream" "$snapshot/after"; then
+        changed=1
+    elif ! cmp -s "$stream" "$snapshot/before"; then
+        fail 'nginx was edited independently. Refusing to overwrite the stream.'
+    fi
+    check_rollback_records
     test_stream "$snapshot/before"
+
     : >"$snapshot/pending"
     sync -f "$snapshot"
+    # Stop routing traffic to the inbound before removing it from the panel.
     if (( changed )); then
         cmp -s "$stream" "$snapshot/after" || fail 'The nginx stream changed during rollback.'
         put "$snapshot/before" "$stream"
     fi
-    if (( changed )) || ! port_free "$fallback"; then reload_stream before; fi
+    if (( changed )) || ! port_free "$fallback"; then
+        reload_stream before
+    fi
     remove_proxy
+
     rm -f -- "$vault/current"
     rm -f -- "$snapshot/pending" "$snapshot/creating"
     log "Rollback complete. The original backup remains in $snapshot."
@@ -737,13 +788,17 @@ apply() {
     prepare_records
     backup
     armed=1
+
     cmp -s "$stream" "$snapshot/before" || fail 'The nginx stream changed during preparation.'
     create_proxy
     cmp -s "$stream" "$snapshot/before" || fail 'The nginx stream changed before reload.'
     put "$snapshot/after" "$stream"
     reload_stream after
+
     match_records
-    if ! mtg_ready || ! nginx_ready; then fail 'The new loopback listeners are not healthy.'; fi
+    if ! mtg_ready || ! nginx_ready; then
+        fail 'The new loopback listeners are not healthy.'
+    fi
     sync -f "$snapshot"
     rm -f -- "$snapshot/pending"
     armed=0
@@ -761,6 +816,8 @@ installed_proxy() {
     [[ $iid =~ ^[1-9][0-9]{0,14}$ && $cid =~ ^[1-9][0-9]{0,14}$ ]] || fail 'Invalid installation IDs.'
     validate_transport complete
     inspect_clients
+
+    # Listing reads no secrets and does not depend on running listeners.
     if [[ $mode == --list-clients ]]; then
         list_clients
         return
@@ -770,7 +827,10 @@ installed_proxy() {
     else
         check_secrets
     fi
-    if ! mtg_ready || ! nginx_ready; then fail 'Check the managed MTG client configuration and nginx listeners.'; fi
+    if ! mtg_ready || ! nginx_ready; then
+        fail 'Check the managed MTG client configuration and nginx listeners.'
+    fi
+
     case $mode in
         --show-link) show_links ;;
         --add-client) add_client "$arg" ;;
@@ -782,50 +842,78 @@ installed_proxy() {
     esac
 }
 
-main() {
-    local cmd
+# Command line and execution
+
+parse_arguments() {
     case $mode in
         --add-client)
             [[ $# == 2 && $2 =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$ ]] ||
-                fail 'Use --add-client NAME. See --help for the allowed characters.' ;;
+                fail 'Use --add-client NAME. See --help for the allowed characters.'
+            ;;
         --show-link)
             [[ $# == 1 || ( $# == 2 && $2 =~ ^[1-9][0-9]{0,14}$ ) ]] ||
-                fail 'Use --show-link [ID] with a numeric ID from --list-clients.' ;;
+                fail 'Use --show-link [ID] with a numeric ID from --list-clients.'
+            ;;
         --check|--apply|--list-clients|--rollback|-h|--help)
             (( $# <= 1 )) || fail 'Choose one mode. Never pass credentials as arguments.'
-            if [[ $mode == -h || $mode == --help ]]; then usage; exit 0; fi ;;
-        *) usage >&2; fail 'Unknown option.' ;;
+            if [[ $mode == -h || $mode == --help ]]; then
+                usage
+                exit 0
+            fi
+            ;;
+        *)
+            usage >&2
+            fail 'Unknown option.'
+            ;;
     esac
+}
+
+prepare_run() {
+    local cmd
     (( EUID == 0 )) || fail 'Run as root.'
     for cmd in sqlite3 jq openssl nginx systemctl ss sha256sum curl flock awk od realpath sync sort base64 cmp wc; do
         command -v "$cmd" >/dev/null || fail "Missing command: $cmd"
     done
+
     [[ ! -L /run/3x-ui-pro-update.lock ]] || fail 'Unexpected lock file symlink.'
     exec 9>/run/3x-ui-pro-update.lock
     flock -n 9 || fail 'Another update or renewal is running.'
     [[ ! -e /var/lib/3x-ui-pro-update.pending ]] || fail 'Resolve the unfinished panel upgrade first.'
+
     work=$(mktemp -d /run/3x-ui-tg.XXXXXXXX)
     trap cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
     private_dir "$work"
+}
+
+main() {
+    parse_arguments "$@"
+    prepare_run
     layout
-    if [[ -e $vault/current || -L $vault/current ]]; then load_backup; fi
+    if [[ -e $vault/current || -L $vault/current ]]; then
+        load_backup
+    fi
+
+    # Recovery must also work when the public route is unavailable.
     if [[ $mode == --rollback ]]; then
         [[ -n $snapshot ]] || fail 'No managed installation to roll back.'
         authenticate
         rollback
         return 0
     fi
+
     nginx -t >"$work/test.log" 2>&1 || fail 'The existing nginx configuration is invalid.'
     if ! panel_ready "$webport" || ! panel_ready 443; then
         fail 'The local HTTPS panel or its public route is unavailable.'
     fi
+
     if [[ -n $snapshot ]]; then
         installed_proxy "${2:-}"
         return 0
     fi
+
     [[ $mode == --check || $mode == --apply ]] || fail 'No active managed proxy. Use --apply first.'
     plan
     if [[ $mode == --apply ]]; then

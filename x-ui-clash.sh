@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Standalone migration from the 3x-ui-pro Clash template to 3x-ui v3.12.0.
-# Use the main updater first if needed. No installers, package downloads or cron jobs.
+# Standalone migration from the 3x-ui-pro Clash template to native panel profiles.
+# Use x-ui-migrate.sh first if needed. No installers, package downloads or cron jobs.
 set +x
 set -Eeuo pipefail
 shopt -s inherit_errexit
@@ -9,19 +9,24 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 unset CDPATH BASH_ENV ENV
 cd /
 
-readonly db=/etc/x-ui/x-ui.db app=/usr/local/x-ui/x-ui
+readonly db=/etc/x-ui/x-ui.db
+readonly app=/usr/local/x-ui/x-ui
 readonly tpl=/var/www/subpage/clash.yaml.tpl
 readonly vault=/var/backups/3x-ui-pro-clash
 readonly shared=/etc/nginx/snippets/includes.conf
 readonly keys="'subClashEnable','subClashPath','subClashURI','subClashRules','subClashEnableRouting','subClashAutoDetect','subClashUserAgentRegex'"
 readonly agent_regex='(?i)(clash|mihomo|rabbit-hole|stash|surfboard)'
 readonly template_digest=34b7ce42a420fe0879ebf9638aadd11b097c024280ade6bf04034a7f8192f750
-work= snapshot= site= domain= sub_path= port= panel_path= pid= token= tmp=
-phase=original target= armed=0 legacy=0
-mode=${1:---check}
+
+# Keep the previous phase available to the EXIT trap until verification succeeds.
+work='' snapshot='' tmp=''
+phase=original armed=0
+site='' domain='' sub_path='' panel_path='' port=''
+pid='' token='' legacy=0
 
 log() { printf '%s\n' "$*" >&2; }
 fail() { log "ERROR: $*"; exit 1; }
+
 usage() {
     cat <<'HELP'
 sudo bash x-ui-clash.sh [--check | --stage | --verify | --switch | --rollback]
@@ -41,6 +46,18 @@ The native profile disables LAN access. It keeps the original routing and DNS.
 The panel and subscription servers reload via HUP. Xray is not restarted by this script.
 HELP
 }
+
+parse_arguments() {
+    (( $# <= 1 )) || fail 'Select a single mode. Do not pass subscription IDs as arguments.'
+    mode=${1:---check}
+    case $mode in
+        -h|--help) usage; exit 0 ;;
+        --check|--stage|--switch|--verify|--rollback) ;;
+        *) usage >&2; fail 'Unknown option.' ;;
+    esac
+}
+
+# File and database access
 
 regular() {
     [[ -f $1 && ! -L $1 && $(realpath -e -- "$1") == "$1" ]] ||
@@ -82,14 +99,18 @@ read_clash() {
     read_settings "$keys" "$1" || fail 'Could not read Clash settings. Check for duplicate keys.'
 }
 
-layout() {
-    local v base name label version envfile
+# Panel and subscription layout
+
+inspect_panel() {
+    local version envfile
     regular "$app"
     regular "$db"
     regular "$shared"
     version=$("$app" -v 2>/dev/null) || fail 'Cannot determine the installed panel version.'
-    [[ $version =~ ^(x-ui[[:space:]]+)?v?3\.12\.0$ ]] ||
-        fail 'This migration targets 3x-ui v3.12.0. Check the installed version first.'
+    [[ $version =~ ^(x-ui[[:blank:]]+)?v?((0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2})$ ]] ||
+        fail 'Expected a stable 3x-ui version in major.minor.patch format.'
+    printf '%s\n' 3.12.0 "${BASH_REMATCH[2]}" | sort -VC ||
+        fail 'This add-on requires 3x-ui v3.12.0 or later. Run x-ui-migrate.sh first.'
     if [[ $mode != --rollback ]]; then
         systemctl is-active --quiet nginx || fail 'nginx is not active.'
     fi
@@ -109,6 +130,10 @@ layout() {
         fi
     done
     rm -f -- "$work/env"
+}
+
+read_subscription_layout() {
+    local path name url label
     read_settings "'subEnable','subPath','subURI','subPort','subJsonPath','subJsonEnable','webBasePath','subListen','subCertFile','subKeyFile'" \
         "$work/layout.json" || fail 'Could not read the subscription settings.'
     jq -e '(.subEnable // "true") == "true" and
@@ -119,22 +144,31 @@ layout() {
     port=$(jq -er .subPort "$work/layout.json")
     [[ $port =~ ^[1-9][0-9]{3,4}$ && $port -ge 10000 && $port -le 59151 ]] ||
         fail 'Nonstandard subscription port.'
+
     for name in subPath webBasePath subJsonPath; do
-        if [[ $name == subJsonPath ]] && jq -e '(.subJsonPath // "") == "" and .subJsonEnable != "true"' "$work/layout.json" >/dev/null; then
+        if [[ $name == subJsonPath ]] &&
+           jq -e '(.subJsonPath // "") == "" and .subJsonEnable != "true"' "$work/layout.json" >/dev/null; then
             continue
         fi
-        v=$(jq -er --arg name "$name" '.[$name]' "$work/layout.json")
-        [[ $v =~ ^/?([a-zA-Z0-9_-]{1,128})/?$ ]] || fail "Unsupported $name."
-        v=${BASH_REMATCH[1]}
-        [[ $v != mihomo ]] || fail 'The /mihomo/ path is already in use.'
-        case $name in subPath) sub_path=$v ;; webBasePath) panel_path=$v ;; esac
+        path=$(jq -er --arg name "$name" '.[$name]' "$work/layout.json")
+        [[ $path =~ ^/?([a-zA-Z0-9_-]{1,128})/?$ ]] || fail "Unsupported $name."
+        path=${BASH_REMATCH[1]}
+        [[ $path != mihomo ]] || fail 'The /mihomo/ path is already in use.'
+        case $name in
+            subPath) sub_path=$path ;;
+            webBasePath) panel_path=$path ;;
+        esac
     done
-    base=$(jq -er .subURI "$work/layout.json")
+
+    url=$(jq -er .subURI "$work/layout.json")
     label='[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
-    [[ $base =~ ^https://($label(\.$label)+)(:443)?/$sub_path/?$ ]] ||
+    [[ $url =~ ^https://($label(\.$label)+)(:443)?/$sub_path/?$ ]] ||
         fail 'Expected the standard HTTPS subscription URL.'
     domain=${BASH_REMATCH[1],,}
     [[ ${#domain} -le 253 && $sub_path != "$panel_path" ]] || fail 'Invalid domain or path conflict.'
+}
+
+check_panel_site() {
     site="/etc/nginx/sites-available/$domain"
     regular "$site"
     [[ $(readlink -f "/etc/nginx/sites-enabled/$domain") == "$site" ]] ||
@@ -149,8 +183,9 @@ layout() {
         legacy=1
         log 'Original dual-site layout detected. Only the main site will select native YAML.'
     fi
-    read_clash "$work/live.json"
 }
+
+# Native profiles and nginx routes
 
 # Accept only the repository template after reversing its two installation-time
 # substitutions. This prevents a local template from overriding native proxies.
@@ -166,7 +201,8 @@ build_profile() {
       END { if (replaced != 1) exit 1 }
     ' "$tpl" >"$work/stock.yaml" || fail 'The installed Clash provider URL is not the expected URL.'
     digest=$(sha256sum <"$work/stock.yaml")
-    [[ ${digest%% *} == "$template_digest" ]] || fail 'The Clash template differs from the supported revision. Review local customizations first.'
+    [[ ${digest%% *} == "$template_digest" ]] ||
+        fail 'The Clash template differs from the supported revision. Review local customizations first.'
     awk '
       /^proxy-providers:$/ { skip=1 }
       /^proxy-groups:$/ { skip=0 }
@@ -295,8 +331,7 @@ test_site() {
         fail 'The proposed configuration failed nginx -t. No candidate files were installed.'
 }
 
-plan() {
-    local name
+check_existing_settings() {
     jq -e '(.subClashEnable // "false") == "false" and
            (.subClashEnableRouting // "false") == "false" and
            (.subClashAutoDetect // "false") == "false" and
@@ -307,6 +342,9 @@ plan() {
        grep -Fq 'location ^~ /'"$sub_path"'/' "$shared"; then
         fail 'A native route or conflicting nginx location already exists.'
     fi
+}
+
+prepare_profiles() {
     build_profile
     cp -p -- "$site" "$work/original.site"
     cp -- "$work/live.json" "$work/original.json"
@@ -321,8 +359,11 @@ plan() {
     else
         jq -cS '.subClashAutoDetect="true"' "$work/staged.json" >"$work/native.json"
     fi
-    # Exercise the actual forward and rollback transactions on a scratch table.
-    # The live database is opened read-only throughout --check.
+}
+
+# Exercise forward and rollback transactions on a scratch table.
+# The live database is opened read-only throughout --check.
+check_settings_transactions() {
     sqlite3 -batch -bail -init /dev/null "$work/scratch.db" \
         'CREATE TABLE settings(id INTEGER PRIMARY KEY, key TEXT, value TEXT);' ||
         fail 'Could not create the private SQLite check database.'
@@ -332,6 +373,13 @@ plan() {
         write_settings "$work/staged.json" "$work/native.json" "$work/scratch.db" &&
         write_settings "$work/native.json" "$work/original.json" "$work/scratch.db" ||
         fail 'The SQLite transaction check failed. Check sqlite3 JSON and readfile support.'
+}
+
+plan() {
+    local name
+    check_existing_settings
+    prepare_profiles
+    check_settings_transactions
     for name in staged native; do
         render_site "$name" "$work/$name.site"
         test_site "$work/$name.site"
@@ -367,6 +415,8 @@ COMMIT;
 SQL
 }
 
+# Persistent migration state
+
 read_phase() {
     [[ -e $vault || -L $vault ]] || return 0
     private_dir "$vault"
@@ -384,7 +434,10 @@ read_phase() {
         fail 'The subscription layout has changed since staging. Review the saved site first.'
     regular "$snapshot/phase"
     phase=$(<"$snapshot/phase")
-    case $phase in original|staged|native) ;; *) fail 'Invalid saved phase.' ;; esac
+    case $phase in
+        original|staged|native) ;;
+        *) fail 'Invalid saved phase.' ;;
+    esac
     if [[ -e $snapshot/pending ]]; then
         [[ $mode == --rollback ]] || fail 'Interrupted change detected. Use --rollback.'
     else
@@ -407,6 +460,8 @@ save_plan() {
     sync -f "$vault"
     log "Saved the original site, Clash settings and proposed profiles in $snapshot."
 }
+
+# Subscription and service checks
 
 # Local TLS only. Keep the token out of command arguments and shell tracing.
 request() {
@@ -450,7 +505,8 @@ links_ok() {
 }
 
 verify_client() {
-    yaml_ok "mihomo/$token" 'Mihomo' || fail 'The native test profile is missing nodes, rules or metadata. Check the test account and its device policy.'
+    yaml_ok "mihomo/$token" 'Mihomo' ||
+        fail 'The native test profile is missing nodes, rules or metadata. Check the test account and its device policy.'
     if [[ $1 == native ]]; then
         yaml_ok "$sub_path/$token" 'Clash' || fail 'The original URL did not return native YAML.'
         links_ok || fail 'The original provider request did not return subscription links.'
@@ -475,7 +531,7 @@ ready() {
 reload_services() {
     local attempt action=${1:-apply}
     nginx -t >"$work/test.log" 2>&1 || fail 'Installed nginx configuration failed validation.'
-    # In 3x-ui v3.12.0 HUP rebuilds the two HTTP servers. USR1 restarts Xray.
+    # Use HUP to reload both HTTP servers. USR1 would restart Xray.
     if [[ $action == restore ]] && ! systemctl is-active --quiet x-ui; then
         systemctl start x-ui
         pid=$(systemctl show -p MainPID --value x-ui)
@@ -494,6 +550,8 @@ reload_services() {
     fail 'The panel or subscription server is unavailable, or the panel PID changed.'
 }
 
+# Applying and recovering changes
+
 # Accept a mix of two known phases only during recovery from an interrupted
 # write. Never replace a site or setting that no longer matches our snapshot.
 restore_state() {
@@ -503,7 +561,8 @@ restore_state() {
         if cmp -s "$work/recovery.json" "$snapshot/$known.json"; then found_db=1; fi
         if cmp -s "$site" "$snapshot/$known.site"; then found_site=1; fi
     done
-    (( found_db && found_site )) || fail 'External changes detected during recovery. No further settings will be overwritten.'
+    (( found_db && found_site )) ||
+        fail 'External changes detected during recovery. No further settings will be overwritten.'
     test_site "$snapshot/$status.site"
     write_settings "$work/recovery.json" "$snapshot/$status.json" || fail 'Could not restore the saved Clash settings.'
     put "$snapshot/$status.site" "$site"
@@ -544,6 +603,7 @@ cleanup() {
 }
 
 apply_change() {
+    local target=$1
     test_site "$snapshot/$target.site"
     cmp -s "$site" "$snapshot/$phase.site" || fail 'The nginx site changed during preparation.'
     ready || fail 'Check the existing panel, nginx and subscription server before applying changes.'
@@ -560,16 +620,12 @@ apply_change() {
     finish "$target"
 }
 
-main() {
+# Command dispatch
+
+prepare_run() {
     local cmd
-    (( $# <= 1 )) || fail 'Select a single mode. Do not pass subscription IDs as arguments.'
-    case $mode in
-        -h|--help) usage; exit 0 ;;
-        --check|--stage|--switch|--verify|--rollback) ;;
-        *) usage >&2; fail 'Unknown option.' ;;
-    esac
     (( EUID == 0 )) || fail 'Run as root.'
-    for cmd in sqlite3 jq nginx systemctl sha256sum curl flock base64 awk realpath sync; do
+    for cmd in sqlite3 jq nginx systemctl sha256sum curl flock base64 awk realpath sync sort; do
         command -v "$cmd" >/dev/null || fail "Missing command: $cmd"
     done
     [[ ! -L /run/3x-ui-pro-update.lock ]] || fail 'Unexpected lock file symlink.'
@@ -582,40 +638,65 @@ main() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
     trap 'exit 129' HUP
-    layout
-    read_phase
-    if [[ $mode == --rollback ]]; then
-        [[ -n $snapshot ]] || fail 'No active migration to roll back.'
-        printf 'original\n' >"$snapshot/pending"
-        restore_state original
-        return 0
+}
+
+check_phase() {
+    case $phase in
+        original) plan ;;
+        staged) test_site "$snapshot/native.site" ;;
+        native) test_site "$snapshot/original.site" ;;
+    esac
+    log "Current phase: $phase. No changes applied."
+}
+
+stage_profiles() {
+    [[ $phase == original ]] || fail "Already $phase. Use --verify or --rollback."
+    plan
+    save_plan
+    apply_change staged
+    log 'Staged. Try https://<panel-domain>/mihomo/<test-id> in a separate client profile.'
+    log 'The original subscription URL still uses the previous generator.'
+}
+
+verify_active_profile() {
+    [[ $phase != original ]] || fail 'Run --stage first.'
+    get_test_id
+    verify_client "$phase"
+}
+
+switch_profiles() {
+    verify_active_profile
+    if [[ $phase == staged ]]; then
+        apply_change native
+        log 'Native detection is active. The original URL and provider mode were verified.'
     fi
-    nginx -t >"$work/test.log" 2>&1 || fail 'The current nginx configuration failed validation.'
+}
+
+rollback() {
+    [[ -n $snapshot ]] || fail 'No active migration to roll back.'
+    printf 'original\n' >"$snapshot/pending"
+    restore_state original
+}
+
+main() {
+    parse_arguments "$@"
+    prepare_run
+    inspect_panel
+    read_subscription_layout
+    check_panel_site
+    read_clash "$work/live.json"
+    read_phase
+
+    # Recovery can replace a broken live site with a validated snapshot.
+    if [[ $mode != --rollback ]]; then
+        nginx -t >"$work/test.log" 2>&1 || fail 'The current nginx configuration failed validation.'
+    fi
     case $mode in
-        --check)
-            case $phase in
-                original) plan ;;
-                staged) test_site "$snapshot/native.site" ;;
-                native) test_site "$snapshot/original.site" ;;
-            esac
-            log "Current phase: $phase. No changes applied." ;;
-        --stage)
-            [[ $phase == original ]] || fail "Already $phase. Use --verify or --rollback."
-            plan
-            save_plan
-            target=staged
-            apply_change
-            log 'Staged. Try https://<panel-domain>/mihomo/<test-id> in a separate client profile.'
-            log 'The original subscription URL still uses the previous generator.' ;;
-        --verify|--switch)
-            [[ $phase != original ]] || fail 'Run --stage first.'
-            get_test_id
-            verify_client "$phase"
-            if [[ $mode == --switch && $phase == staged ]]; then
-                target=native
-                apply_change
-                log 'Native detection is active. The original URL and provider mode were verified.'
-            fi ;;
+        --check)    check_phase ;;
+        --stage)    stage_profiles ;;
+        --verify)   verify_active_profile ;;
+        --switch)   switch_profiles ;;
+        --rollback) rollback ;;
     esac
 }
 
