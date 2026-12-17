@@ -409,7 +409,7 @@ _upgrade_db_project() {
             elif $s.network == "ws" or $s.network == "grpc" then
                 (if $s.network == "ws" then $s.wsSettings.path else $s.grpcSettings.serviceName end) as $route |
                 if (($route // "") | test("^/?[0-9]+/")) then
-                    if .tag != ("inbound-" + (.port|tostring)) or
+                    if (.tag != "inbound-\(.port)" and .tag != "in-\(.port)-tcp") or
                        ($s.network == "ws" and .protocol != "vless") or
                        ($s.network == "grpc" and .protocol != "trojan")
                     then error("nonstandard transport")
@@ -435,7 +435,7 @@ inspect_database() {
     declare -g web_cert web_key sub_cert sub_key web_listen sub_listen extra_count
     declare -ga routes=() xhttp=() managed_tcp_ports=() enabled_tcp_ports=()
     declare -ga managed_ids=()
-    declare -gA owned_transports=()
+    declare -g reality_id=''
     extra_count=0
     enabled_xhttp=0
     reality_domain=''
@@ -464,6 +464,7 @@ inspect_database() {
                     || die 'Expected a single REALITY domain on the standard inbound.'
                 reality_domain=${route,,}
                 reality_enabled=$enabled
+                reality_id=$id
                 ;;
             xhttp)
                 [[ ${#xhttp[@]} == 0 && $route =~ ^/[A-Za-z0-9_-]{1,255}$ &&
@@ -480,7 +481,7 @@ inspect_database() {
                 [[ $route =~ ^/$inbound_port/[a-zA-Z0-9_-]{1,255}$ && -z ${used[$inbound_port]+present} ]] \
                     || die 'Port conflict or nonstandard WS/gRPC path.'
                 used[$inbound_port]=1
-                routes+=("$kind $inbound_port $route")
+                if [[ $enabled == 1 ]]; then routes+=("$kind $inbound_port $route"); fi
                 ;;
             *) die 'Invalid 3x-ui inventory format.' ;;
         esac
@@ -489,9 +490,6 @@ inspect_database() {
         [[ $id =~ ^[1-9][0-9]{0,14}$ && $enabled =~ ^[01]$ &&
            ( -z $listen || $listen == 127.0.0.1 || $listen == 0.0.0.0 || $listen == :: ) ]] \
             || die 'Unsupported address or status for an Xray inbound.'
-        [[ -z ${owned_transports[$kind]+present} ]] ||
-            die 'Multiple local inbounds match one installer transport. Review their bindings manually.'
-        owned_transports[$kind]=$id
         managed_ids+=("$id")
         managed_tcp_ports+=("$inbound_port")
         if [[ $listen != 127.0.0.1 ]]; then bind_change=1; fi
@@ -559,7 +557,7 @@ check_public_hosts() {
     ids=$(IFS=,; printf '%s' "${managed_ids[*]}")
     [[ $ids =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] || die 'Missing managed TCP inbound IDs.'
     if ! _upgrade_db_read "$source_db" <<SQL | jq -se --arg domain "$domain" --arg reality "$reality_domain" \
-        --argjson ids "[$ids]" --argjson rid "${owned_transports[reality]}" '
+        --argjson ids "[$ids]" --argjson rid "$reality_id" '
         def names: if . == null or . == "" then [] elif type == "array" then . else (fromjson // []) end;
         if length == 1 then .[0] else error("missing Hosts") end | . as $rows |
         ([$rows[].inbound_id] | unique) == ($ids | sort) and
@@ -622,7 +620,8 @@ SQL
     cat <<'SQL'
 INSERT INTO checks SELECT count(*)=(SELECT count(*) FROM managed)
 FROM managed m JOIN inbounds i ON i.id=m.id AND i.port=m.port
-WHERE i.node_id IS NULL AND i.tag=('inbound-' || m.port)
+WHERE i.node_id IS NULL AND (i.tag=('inbound-' || m.port)
+  OR (m.port BETWEEN 10000 AND 59151 AND i.tag=('in-' || m.port || '-tcp')))
   AND coalesce(i.listen,'') IN ('','127.0.0.1','0.0.0.0','::');
 INSERT INTO checks SELECT NOT EXISTS (
     SELECT 1 FROM settings WHERE key IN ('webListen','subListen')

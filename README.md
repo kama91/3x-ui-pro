@@ -12,7 +12,7 @@ Set up [3x-ui](https://github.com/MHSanaei/3x-ui) and Xray on one server with tw
 | Subscriptions | 3x-ui serves a web page to browsers and a native YAML profile with embedded nodes to Clash, Mihomo or Stash on the same link. |
 | Diagnostics | Sign in for browser speed tests and MTR route tracing. |
 
-Installation and migration use the [latest stable 3x-ui release](https://github.com/MHSanaei/3x-ui/releases/latest) and verify the archive's SHA-256 checksum. Run commands as **root** in Bash with `curl` installed.
+New installations default to the [latest stable 3x-ui release](https://github.com/MHSanaei/3x-ui/releases/latest). Migration always selects that release. Both verify the archive's SHA-256 checksum. Run commands as **root** in Bash with `curl` installed.
 
 ## Installation
 
@@ -26,11 +26,46 @@ Installation and migration use the [latest stable 3x-ui release](https://github.
 bash <(curl -fsSL https://raw.githubusercontent.com/kama91/3x-ui-pro/main/x-ui-install.sh)
 ```
 
+The installer shows six steps. Set `NO_COLOR=1` for plain terminal output. Before changing UFW it resolves both domains with the server's resolver and checks every A and AAAA address against local addresses and the detected public IP. It makes one HTTPS request to [ipwho.is](https://ipwhois.io/documentation) for the public IP and country flag. The request omits both domains. If the lookup fails, the installer uses local addresses and 🌐.
+
+If the server is behind NAT and the public address differs, verify forwarding for both domains on TCP 80 and 443 before passing `--allow-dns-mismatch`. Both names must still resolve. This check cannot confirm public reachability.
+
+If installation fails after a UFW change, the installer restores the saved policy, IPv4 and IPv6 rules and active or inactive state. If UFW changed independently or recovery fails, review the private backup at the path printed by the installer. Installed packages and issued certificates remain.
+
 **First connection** — Save the login details and diagnostics URL. Sign in, create a client and import its subscription link into your app.
 
 **Native Clash** is enabled on new installations. Use the regular subscription link or `https://panel.example.com/mihomo/<subscription-id>` with your own domain and ID. Treat both links as credentials. The installer checks the routes without creating a test client. After creating a client, you can run `bash x-ui-clash.sh --verify` to check the profile and the original link locally.
 
 The installer verifies the downloaded [Clash template](assets/clash/clash.yaml) and saves its DNS, seven groups and 13 rule providers in the panel's Clash routing settings. Unmatched traffic uses `DIRECT`. The profile disables LAN sharing and includes the client's nodes directly. Enable automatic profile updates in your app to receive changes to the node list. The server suggests a one-hour refresh interval. Later edits to the source template do not update installed profiles.
+
+### Choose a release
+
+If the latest release causes problems, select a verified version on a **clean server**. Both `3.12.0` and `3.11.0` accept a leading `v`. These versions use checksums stored in the installer for amd64 and arm64. To supply the matching archive, add `--archive /absolute/path/to/release.tar.gz`. The installer never downgrades automatically.
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/kama91/3x-ui-pro/main/x-ui-install.sh &&
+  bash x-ui-install.sh -version 3.12.0
+```
+
+Use `-version 3.11.0` only as a temporary fallback. It lacks [later security fixes](https://github.com/MHSanaei/3x-ui/releases/tag/v3.12.0). Native Clash is included, but the separate Clash, Telegram and watchdog tools require at least v3.12.0.
+
+### Add WS or gRPC routes
+
+On a native installation, create or clone a local inbound in the panel. Keep the default tag, set **Listen** to `127.0.0.1` and choose a free port from `10000` through `59151`. Select `none` for inbound security. Use the same port in the path or service name.
+
+| Transport | Example port | Field | Example value |
+| --- | --- | --- | --- |
+| VLESS over WebSocket | 25001 | Path | `/25001/example-ws` |
+| Trojan over gRPC | 25002 | Service Name | `/25002/example-grpc` |
+
+Use letters, digits, `_` or `-` after the second slash. Set the WS Host or gRPC Authority to the panel domain. In **Hosts**, associate the new inbound with the panel domain, port `443` and TLS. Enable the inbound and apply the panel changes. Then sync the routes from the server.
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/kama91/3x-ui-pro/main/x-ui-install.sh &&
+  bash x-ui-install.sh --sync-routes
+```
+
+Run it again after changing, disabling or deleting a route. The command reads the panel database, checks Xray listeners, validates the proposed nginx configuration and reloads nginx only when the routes change. It leaves UFW and the database untouched. It refuses to overwrite a customized snippet and restores the previous snippet if activation fails.
 
 ## Migration
 
