@@ -22,6 +22,7 @@ readonly marker=/var/lib/3x-ui-pro-update.pending
 readonly vault=/var/backups/3x-ui-pro-update
 readonly tg_vault=/var/backups/3x-ui-pro-tgproxy
 readonly clash_vault=/var/backups/3x-ui-pro-clash
+readonly agent_regex='(?i)(clash|mihomo|rabbit-hole|stash|surfboard)'
 
 # Command-line options
 action=check
@@ -39,6 +40,7 @@ arch=''
 renewal_only=0
 bind_change=0
 reality_enabled=0
+native_clash=0
 declare -A src=() dst=()
 declare -A changes=() modes=()
 declare -a active_ports=()
@@ -312,6 +314,59 @@ _upgrade_db_domain() {
 
 _upgrade_db_port() {
     [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$1 <= 65535 ))
+}
+
+# Shared by the fresh installer and the standalone Clash transition. Only
+# transform the reviewed template. The panel supplies the actual proxies.
+native_clash_rules() {
+    local digest
+    digest=$(sha256sum <"$1") || return 1
+    [[ ${digest%% *} == 34b7ce42a420fe0879ebf9638aadd11b097c024280ade6bf04034a7f8192f750 ]] || return 1
+    awk '
+      /^proxy-providers:$/ { skip=1 }
+      /^proxy-groups:$/ { skip=0 }
+      skip { next }
+      /^allow-lan:/ { print "allow-lan: false"; next }
+      /^    use:$/ { print "    include-all-proxies: true"; groups++; next }
+      /^      - sub$/ { next }
+      /^  [^ ]+:$/ && providers { count++ }
+      /^rule-providers:$/ { providers=1 }
+      /^rules:$/ { providers=0 }
+      /^  - MATCH,DIRECT$/ { direct++ }
+      /^(proxies|proxy-providers):|\$\{|[?]provider=1/ { exit 1 }
+      { print }
+      END { if (groups != 7 || count != 13 || direct != 1) exit 1 }
+    ' "$1" >"$2"
+}
+
+native_clash_settings() {
+    jq -ncS --rawfile rules "$1" --arg url "https://$domain/mihomo/" \
+        --arg agent "$agent_regex" --arg detect "$2" '{
+        subClashEnable:"true", subClashPath:"/mihomo/", subClashURI:$url,
+        subClashAutoDetect:$detect, subClashUserAgentRegex:$agent,
+        subClashEnableRouting:"true", subClashRules:$rules
+    }'
+}
+
+native_clash_valid() {
+    jq -e --arg url "https://$domain/mihomo/" --arg agent "$agent_regex" '
+        length == 7 and .subClashEnable == "true" and (.subClashPath | test("^/?mihomo/?$")) and
+        .subClashURI == $url and .subClashAutoDetect == "true" and
+        .subClashUserAgentRegex == $agent and .subClashEnableRouting == "true" and
+        (.subClashRules | type == "string" and test("\\S"))' >/dev/null
+}
+
+check_native_clash_settings() {
+    # Allow operators to edit the routing profile in the panel. Never overwrite
+    # these settings on upgrade or accept missing or duplicate managed keys.
+    if ! _upgrade_db_read "$1" <<'SQL' | native_clash_valid
+SELECT CASE WHEN count(*)=7 AND count(DISTINCT key)=7 THEN json_group_object(key,value) ELSE '{}' END
+FROM settings WHERE key IN ('subClashEnable','subClashPath','subClashURI','subClashRules',
+                            'subClashEnableRouting','subClashAutoDetect','subClashUserAgentRegex');
+SQL
+    then
+        die 'The native Clash settings do not match the managed subscription routes.'
+    fi
 }
 
 _upgrade_db_inventory() {
@@ -763,6 +818,25 @@ _nginx_check_original() {
         die "Unknown or manually modified nginx template ($section)."
 }
 
+_nginx_native_clash_maps() {
+    # Provider refreshes must receive raw links even when the client identifies
+    # as Mihomo. Leave the browser and the normal panel auto-detection intact.
+    cat <<'EOF'
+map $arg_provider $xui_mihomo_agent {
+    default $http_user_agent;
+    1 "";
+}
+map $arg_provider $xui_mihomo_accept {
+    default $http_accept;
+    1 "*/*";
+}
+map $upstream_http_content_type $xui_mihomo_interval {
+    default $upstream_http_profile_update_interval;
+    ~*^application/yaml 1;
+}
+EOF
+}
+
 _nginx_maps() {
     cat <<EOF
 # No URLs, request arguments, cookies or referrers in access logs.
@@ -776,6 +850,11 @@ map \$ssl_server_name \$xui_sni {
     $reality_domain $reality_domain;
     default "";
 }
+EOF
+    if (( native_clash )); then
+        _nginx_native_clash_maps
+    else
+        cat <<EOF
 map \$http_user_agent \$is_clash_ua {
     ~*(clash|mihomo|stash|surfboard|rabbit-hole) 1;
     default 0;
@@ -785,6 +864,9 @@ map "\$is_clash_ua:\$arg_provider:\$request_method:\$arg_format:\$arg_view:\$arg
     "1::HEAD:::" 1;
     default 0;
 }
+EOF
+    fi
+    cat <<EOF
 map \$uri \$xui_login {
     /$panel_path/login \$binary_remote_addr;
     default "";
@@ -1081,10 +1163,30 @@ $sub_proxy
     location /$sub_path/ {
 $sub_proxy
     }
+EOF
+    if (( native_clash )); then
+        cat <<EOF
+    # 3x-ui-pro native Clash subscriptions
+    location ~ "^/(mihomo|$sub_path)/[A-Za-z0-9_-]{1,128}\$" {
+        if (\$request_method !~ ^(GET|HEAD)\$) { return 405; }
+        access_log off;
+        proxy_set_header User-Agent \$xui_mihomo_agent;
+        proxy_set_header Accept \$xui_mihomo_accept;
+        proxy_hide_header Profile-Update-Interval;
+        add_header Profile-Update-Interval \$xui_mihomo_interval;
+        add_header Vary "User-Agent, Accept" always;
+$sub_proxy
+    }
+EOF
+    else
+        cat <<EOF
     location ~ "^/$sub_path/(?<clash_sub_id>[A-Za-z0-9_-]{1,128})\$" {
         if (\$serve_clash_yaml = 1) { rewrite ^ /__clash_api?sub_id=\$clash_sub_id? last; }
 $sub_proxy
     }
+EOF
+    fi
+    cat <<EOF
     location = /assets {
 $sub_proxy
     }
@@ -1097,6 +1199,9 @@ $sub_proxy
     location ^~ /$json_path/ {
 $sub_proxy
     }
+EOF
+    if (( native_clash )); then return 0; fi
+    cat <<EOF
     location = /__clash_api {
         internal;
         limit_req zone=xui_sub burst=20 nodelay;
@@ -1225,6 +1330,7 @@ _nginx_render_files() {
         path=${path#/}
         case $path in
             assets|dns-query|__clash_api|__diag_auth|"$agh_path") die 'A path conflicts with a reserved nginx location.' ;;
+            mihomo) (( !native_clash )) || die 'A path conflicts with the native Clash route.' ;;
         esac
         [[ /$path/ != "$legacy_diag" ]] || die 'A path conflicts with the diagnostics route.'
     done
@@ -1296,6 +1402,7 @@ render_nginx() {
         done
     fi
     if (( !updated )); then
+        (( !native_clash )) || die 'Native Clash requires the loopback nginx layout.'
         for section in "${sections[@]}"; do
             _nginx_check_original "$section" "${original[$section]}"
         done
@@ -1444,6 +1551,13 @@ SQL
             *) dst[$name]="$stage/nginx/sites/${path##*/}" ;;
         esac
     done
+    # This marker selects a candidate only. render_nginx still requires the
+    # installed files to match the generated layout byte for byte.
+    if grep -Fxq '    # 3x-ui-pro native Clash subscriptions' "${src[shared]}"; then
+        native_clash=1
+        check_native_clash_settings "$db"
+        log 'Keeping the native Clash profile and subscription routes.'
+    fi
     plain "$ngx/nginx.conf"
     for path in "$ngx"/sites-enabled/* "$ngx"/stream-enabled/*; do
         case "$path" in
@@ -1664,8 +1778,15 @@ check_webroot() {
 
 prepare_static() {
     local dir file props
+    local -a dirs=(/var/www/html "$diag" "$diag/testfiles")
+    local -a files=(/var/www/html/index.html "$diag/speedtest.js" "$diag/speedtest_worker.js")
+    # Native profiles and their DNS and routing rules live in the panel database.
+    if (( !native_clash )); then
+        dirs+=(/var/www/subpage)
+        files+=(/var/www/subpage/clash.yaml.tpl)
+    fi
     : >"$stage/dirs"
-    for dir in /var/www/html /var/www/subpage "$diag" "$diag/testfiles"; do
+    for dir in "${dirs[@]}"; do
         check_webroot "$dir"
         props=$(stat -c '%u %g %a' -- "$dir")
         if [[ $props != '0 0 755' ]]; then
@@ -1673,13 +1794,16 @@ prepare_static() {
         fi
     done
     # Stage only small known files. Do not copy 1 GB of speed-test data.
-    for file in /var/www/html/index.html /var/www/subpage/clash.yaml.tpl \
-                "$diag/speedtest.js" "$diag/speedtest_worker.js"; do
+    for file in "${files[@]}"; do
         plain "$file"
         [[ -s $file && $(stat -c '%s' -- "$file") -lt 16777216 ]] || die 'Check the sizes of the static files.'
         cp -- "$file" "$stage/static-${file##*/}"
         plan_file "$file" "$stage/static-${file##*/}" 644
     done
+    if (( !native_clash )); then
+        grep -Fq "https://$domain/$sub_path/" "$stage/static-clash.yaml.tpl" ||
+            die 'The installed Clash template does not match the subscription URL.'
+    fi
 }
 
 secure_dirs() {
@@ -1766,6 +1890,11 @@ render_diagnostics() {
             -e 's/if content_length > 200:/if not 0 <= content_length <= 200:/' \
             -e 's/mtr exited \{result.returncode\}: \{error\[:500\]\}/mtr exited {result.returncode}/' \
             "$backend" >"$stage/helper"
+        if (( native_clash )); then
+            # The verified upstream helper bundles a legacy YAML handler.
+            # On native installations keep the worker limited to diagnostics.
+            sed -i '/Clash subscription generator/,/^            return$/d' "$stage/helper"
+        fi
     elif ! grep -Fq '[0-9]{1,3}' "$backend"; then
         log 'The local MTR backend differs from the expected version. Its code remains unchanged.'
     fi
@@ -1775,10 +1904,6 @@ prepare_diagnostics() {
     render_diagnostics "$diag/index.html" "$helper"
     plan_file "$diag/index.html" "$stage/page" 644
     if [[ -f $stage/helper ]]; then plan_file "$helper" "$stage/helper" 755; fi
-    # The Clash template, DNS, providers and clients' filtering rules are untouched.
-    plain /var/www/subpage/clash.yaml.tpl
-    grep -Fq "https://$domain/$sub_path/" /var/www/subpage/clash.yaml.tpl ||
-        die "The installed Clash template does not match the subscription URL."
 }
 
 read_cron() {
@@ -2136,10 +2261,25 @@ frontend_ready() {
 }
 
 check_clash() {
-    # Use a random placeholder, never a customer's token. This tests the local
-    # YAML generator without following the provider link or contacting Xray.
-    local token
+    local token path status
     token=$(openssl rand -hex 12)
+    if (( native_clash )); then
+        check_native_clash_settings "$db"
+        # A fresh database has no clients. A registered subscription handler
+        # returns 404 with its no-cache headers for an unknown ID. Require the
+        # native nginx location too. Test real nodes separately with --verify.
+        for path in "mihomo/$token" "$sub_path/$token" "$sub_path/$token?provider=1"; do
+            status=$(curl -q --silent --noproxy '*' --max-time 5 --resolve "$domain:443:127.0.0.1" \
+                -A 'Clash' -D "$stage/probe.headers" -o /dev/null -w '%{http_code}' --config - \
+                <<<"url = \"https://$domain/$path\"") &&
+                [[ $status == 404 ]] &&
+                grep -Eiq '^(pragma: no-cache|expires: 0)[[:space:]]*$' "$stage/probe.headers" &&
+                grep -Eiq '^vary: User-Agent, Accept[[:space:]]*$' "$stage/probe.headers" ||
+                die 'Could not verify the native subscription routes through local nginx.'
+        done
+        return
+    fi
+    # Legacy installations serve the provider template even for a placeholder.
     curl -q --silent --fail --noproxy '*' --max-time 5 --resolve "$domain:443:127.0.0.1" \
         -A 'Clash' -o "$stage/clash.yaml" --config - \
         <<<"url = \"https://$domain/$sub_path/$token\"" &&
@@ -2294,7 +2434,7 @@ plan_migration() {
     check_firewall
     check_baseline
     plan_bindings
-    mtr_ready || die 'The MTR and Clash backend is not responding.'
+    mtr_ready || die 'The diagnostics backend is not responding.'
 
     prepare_nginx
     prepare_static

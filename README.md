@@ -9,7 +9,7 @@ Set up [3x-ui](https://github.com/MHSanaei/3x-ui) and Xray on one server with tw
 | Web panel | Manage clients and subscriptions. |
 | Xray | VLESS + REALITY, VLESS + WebSocket and Trojan + gRPC on TCP 443. XHTTP is off by default. |
 | HTTPS | nginx routes traffic. Certbot renews Let's Encrypt certificates. |
-| Subscriptions | One link serves a web page to browsers and YAML to Clash, Mihomo or Stash. |
+| Subscriptions | 3x-ui serves a web page to browsers and a native YAML profile with embedded nodes to Clash, Mihomo or Stash on the same link. |
 | Diagnostics | Sign in for browser speed tests and MTR route tracing. |
 
 Installation and migration use the [latest stable 3x-ui release](https://github.com/MHSanaei/3x-ui/releases/latest) and verify the archive's SHA-256 checksum. Run commands as **root** in Bash with `curl` installed.
@@ -28,6 +28,10 @@ bash <(curl -fsSL https://raw.githubusercontent.com/kama91/3x-ui-pro/main/x-ui-i
 
 **First connection** — Save the login details and diagnostics URL. Sign in, create a client and import its subscription link into your app.
 
+**Native Clash** is enabled on new installations. Use the regular subscription link or `https://panel.example.com/mihomo/<subscription-id>` with your own domain and ID. Treat both links as credentials. The installer checks the routes without creating a test client. After creating a client, you can run `bash x-ui-clash.sh --verify` to check the profile and the original link locally.
+
+The installer verifies the downloaded [Clash template](assets/clash/clash.yaml) and saves its DNS, seven groups and 13 rule providers in the panel's Clash routing settings. Unmatched traffic uses `DIRECT`. The profile disables LAN sharing and includes the client's nodes directly. Enable automatic profile updates in your app to receive changes to the node list. The server suggests a one-hour refresh interval. Later edits to the source template do not update installed profiles.
+
 ## Migration
 
 For an existing two-domain setup from this project, take a server snapshot and [check compatibility](x-ui-migrate.sh). The check looks up the latest release on GitHub without downloading the archive.
@@ -39,6 +43,8 @@ curl -fsSLO https://raw.githubusercontent.com/kama91/3x-ui-pro/main/x-ui-migrate
 
 If the check passes, pause panel edits and run `bash x-ui-migrate.sh --apply`. Save the backup ID. Clients may briefly disconnect, but accounts, domains and subscription links stay the same.
 
+Migration preserves the installed Clash mode. Older installations using a template and `?provider=1` can switch separately using the optional tool below.
+
 ## Optional tools
 
 For Telegram and watchdog setup, use a temporary `admin` API token and revoke it afterward.
@@ -46,7 +52,7 @@ For Telegram and watchdog setup, use a temporary `admin` API token and revoke it
 <details>
 <summary><b>AdGuard Home</b> — DNS-over-HTTPS on the panel domain</summary>
 
-Install [AdGuard Home](x-ui-adguard.sh) before staging native Clash. Use `https://panel.example.com/dns-query` with your own panel domain.
+On new installations, [AdGuard Home](x-ui-adguard.sh) works alongside native Clash. On older installations, install AdGuard before running `x-ui-clash.sh --stage`. Use `https://panel.example.com/dns-query` with your own panel domain.
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/kama91/3x-ui-pro/main/x-ui-adguard.sh)
@@ -55,16 +61,19 @@ bash <(curl -fsSL https://raw.githubusercontent.com/kama91/3x-ui-pro/main/x-ui-a
 </details>
 
 <details>
-<summary><b>Clash / Mihomo</b> — switch to the panel's native profile generator</summary>
+<summary><b>Clash / Mihomo</b> — verify profiles or switch an older installation</summary>
 
-Clash already works after installation. [Stage the native generator](x-ui-clash.sh) to try it without changing existing links.
+Use the [Clash tool](x-ui-clash.sh) for 3x-ui v3.12.0 or later.
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/kama91/3x-ui-pro/main/x-ui-clash.sh &&
   bash x-ui-clash.sh --check
 ```
 
-Run `bash x-ui-clash.sh --stage`, then `bash x-ui-clash.sh --verify`. Enter an active test subscription ID when prompted. Test the profile before running `bash x-ui-clash.sh --switch`.
+- **New native installation** — Only `--check` and `--verify` apply. There is no separate Clash migration snapshot.
+- **Older template installation** — Run `bash x-ui-clash.sh --stage` to enable `/mihomo/<subscription-id>` alongside existing links. Run `bash x-ui-clash.sh --verify` and test the profile in your app before running `bash x-ui-clash.sh --switch`. Use `bash x-ui-clash.sh --rollback` to undo this transition.
+
+Use an active test subscription for `--verify` and `--switch`. Enter its ID only at the hidden prompt. Verification checks the subscription response, headers and profile structure. Test each connection in your client separately.
 
 </details>
 

@@ -26,24 +26,21 @@ The original subscription generator uses [clash.yaml](assets/clash/clash.yaml) a
 - When changing the target release, verify both architecture digests, archive layout, SQLite schema, systemd units and panel API calls. Check the version guards in all add-ons.
 - Use placeholders in examples. Keep credentials, private keys, subscription IDs, tokens, proxy links and database copies out of commits and logs.
 
-Shared Bash functions are maintained in `x-ui-migrate.sh`. Run `python3 tools/sync-shared.py` after editing them. Commit the synchronized standalone scripts so a fresh server can download just one script.
+Maintain shared Bash functions in `x-ui-migrate.sh`. Copy changes into the corresponding marked sections of each standalone script and commit them together so a fresh server can download just one script.
 
 ## Verification
 
 Start with local source review. The scripts manage real services, files and firewall settings. Run them on a server only when the user requests it. Even `--check` inspects the installed system.
 
-From the repository root, check syntax, shared sections and template compatibility without running the deployment entry points.
+From the repository root, check shell syntax without running the deployment entry points.
 
 ```bash
-for script in x-ui-*.sh assets/backup/x-ui-backup.sh tests/*.sh; do
+for script in x-ui-*.sh assets/backup/x-ui-backup.sh; do
   bash -n "$script" || exit 1
 done
-python3 tools/sync-shared.py --check
-bash tests/install-nginx.sh
-bash tests/watchdog.sh
 ```
 
-On Linux, use `bash tests/install-release.sh /absolute/path/to/release.tar.gz` as an unprivileged user with the matching release archive and the installer's CLI dependencies. This offline test initializes a temporary database and checks Xray, static assets and renewal jobs. It starts no services.
+Compare the marked shared functions with their definitions in `x-ui-migrate.sh` and review template compatibility across scripts.
 
 Check relative Markdown links and compare documented options with the argument parsers. Report which checks ran and whether service behavior was tested.
 

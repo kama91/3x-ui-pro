@@ -16,7 +16,6 @@ readonly vault=/var/backups/3x-ui-pro-clash
 readonly shared=/etc/nginx/snippets/includes.conf
 readonly keys="'subClashEnable','subClashPath','subClashURI','subClashRules','subClashEnableRouting','subClashAutoDetect','subClashUserAgentRegex'"
 readonly agent_regex='(?i)(clash|mihomo|rabbit-hole|stash|surfboard)'
-readonly template_digest=34b7ce42a420fe0879ebf9638aadd11b097c024280ade6bf04034a7f8192f750
 
 # Keep the previous phase available to the EXIT trap until verification succeeds.
 work='' snapshot='' tmp=''
@@ -40,6 +39,7 @@ sudo bash x-ui-clash.sh [--check | --stage | --verify | --switch | --rollback]
             and check that old provider requests still return links.
 --rollback  Restore only the managed settings and site from before --stage.
 
+Fresh native installations support --check and --verify only.
 Use a dedicated active test subscription for --verify and --switch.
 Enter its ID at the hidden prompt. Never put it on the command line.
 The native profile disables LAN access. It keeps the original routing and DNS.
@@ -175,10 +175,26 @@ check_panel_site() {
         fail 'The main nginx site is not enabled as expected.'
     grep -Eq '^[[:space:]]*listen (127\.0\.0\.1:)?7443 ssl.*proxy_protocol;' "$site" &&
         grep -Fq "server_name $domain;" "$site" &&
-        grep -Fq "location /$sub_path/ {" "$shared" &&
-        grep -Fq "proxy_pass https://127.0.0.1:$port;" "$shared" &&
-        grep -Fq 'if ($serve_clash_yaml = 1)' "$shared" ||
+        grep -Fq "proxy_pass https://127.0.0.1:$port;" "$shared" ||
         fail 'Expected the original or updated 3x-ui-pro nginx layout.'
+}
+
+check_clash_routes() {
+    # Fresh installations have native routes in the shared snippet and no
+    # migration snapshot. Never create or restore a legacy site for them.
+    if grep -Fqx '    # 3x-ui-pro native Clash subscriptions' "$shared"; then
+        [[ -z $snapshot ]] || fail 'The native installation conflicts with a saved Clash migration.'
+        [[ $mode == --check || $mode == --verify ]] ||
+            fail 'Clash was installed natively. Only --check and --verify apply.'
+        grep -Fq "location ~ \"^/(mihomo|$sub_path)/" "$shared" &&
+            native_clash_valid <"$work/live.json" ||
+            fail 'Expected the native Clash routes and settings from the installer.'
+        phase=native
+        return
+    fi
+    grep -Fq "location /$sub_path/ {" "$shared" &&
+        grep -Fq 'if ($serve_clash_yaml = 1)' "$shared" ||
+        fail 'Expected the original Clash subscription routes.'
     if grep -Eq '^[[:space:]]*listen 7443 ssl' "$site"; then
         legacy=1
         log 'Original dual-site layout detected. Only the main site will select native YAML.'
@@ -186,23 +202,11 @@ check_panel_site() {
 }
 
 # Native profiles and nginx routes
-
-# Accept only the repository template after reversing its two installation-time
-# substitutions. This prevents a local template from overriding native proxies.
-build_profile() {
+# BEGIN shared native_clash_rules native_clash_settings native_clash_valid _nginx_native_clash_maps
+native_clash_rules() {
     local digest
-    regular "$tpl"
-    awk -v url="https://$domain/$sub_path/" '
-      $1 == "url:" && $2 == (url "${SUB_ID}?provider=1") {
-        print "    url: https://${DOMAIN}/${SUB_PATH}/${SUB_ID}?provider=1"
-        replaced++; next
-      }
-      { print }
-      END { if (replaced != 1) exit 1 }
-    ' "$tpl" >"$work/stock.yaml" || fail 'The installed Clash provider URL is not the expected URL.'
-    digest=$(sha256sum <"$work/stock.yaml")
-    [[ ${digest%% *} == "$template_digest" ]] ||
-        fail 'The Clash template differs from the supported revision. Review local customizations first.'
+    digest=$(sha256sum <"$1") || return 1
+    [[ ${digest%% *} == 34b7ce42a420fe0879ebf9638aadd11b097c024280ade6bf04034a7f8192f750 ]] || return 1
     awk '
       /^proxy-providers:$/ { skip=1 }
       /^proxy-groups:$/ { skip=0 }
@@ -214,22 +218,33 @@ build_profile() {
       /^rule-providers:$/ { providers=1 }
       /^rules:$/ { providers=0 }
       /^  - MATCH,DIRECT$/ { direct++ }
+      /^(proxies|proxy-providers):|\$\{|[?]provider=1/ { exit 1 }
       { print }
       END { if (groups != 7 || count != 13 || direct != 1) exit 1 }
-    ' "$work/stock.yaml" >"$work/clash-native.yaml" || fail 'Could not preserve all seven groups and 13 rule providers.'
-    if grep -Eq '^(proxies|proxy-providers):|\$\{|[?]provider=1' "$work/clash-native.yaml"; then
-        fail 'The generated YAML contains a provider, proxy override or unresolved placeholder.'
-    fi
+    ' "$1" >"$2"
 }
 
-# Add a main-site regex before the shared include. nginx uses the first matching
-# regex. Keep the legacy handler available for rollback and leave diagnostics alone.
-# There is no new location on the REALITY virtual host.
-render_site() {
-    local state=$1 file=$2 route=mihomo
-    if [[ $state == native ]]; then route="(mihomo|$sub_path)"; fi
-    cat >"$work/maps" <<'NGINX'
-# BEGIN 3x-ui-pro native Clash maps
+native_clash_settings() {
+    jq -ncS --rawfile rules "$1" --arg url "https://$domain/mihomo/" \
+        --arg agent "$agent_regex" --arg detect "$2" '{
+        subClashEnable:"true", subClashPath:"/mihomo/", subClashURI:$url,
+        subClashAutoDetect:$detect, subClashUserAgentRegex:$agent,
+        subClashEnableRouting:"true", subClashRules:$rules
+    }'
+}
+
+native_clash_valid() {
+    jq -e --arg url "https://$domain/mihomo/" --arg agent "$agent_regex" '
+        length == 7 and .subClashEnable == "true" and (.subClashPath | test("^/?mihomo/?$")) and
+        .subClashURI == $url and .subClashAutoDetect == "true" and
+        .subClashUserAgentRegex == $agent and .subClashEnableRouting == "true" and
+        (.subClashRules | type == "string" and test("\\S"))' >/dev/null
+}
+
+_nginx_native_clash_maps() {
+    # Provider refreshes must receive raw links even when the client identifies
+    # as Mihomo. Leave the browser and the normal panel auto-detection intact.
+    cat <<'EOF'
 map $arg_provider $xui_mihomo_agent {
     default $http_user_agent;
     1 "";
@@ -242,8 +257,37 @@ map $upstream_http_content_type $xui_mihomo_interval {
     default $upstream_http_profile_update_interval;
     ~*^application/yaml 1;
 }
-# END 3x-ui-pro native Clash maps
-NGINX
+EOF
+}
+# END shared
+
+# Accept only the repository template after reversing its two installation-time
+# substitutions. This prevents a local template from overriding native proxies.
+build_profile() {
+    regular "$tpl"
+    awk -v url="https://$domain/$sub_path/" '
+      $1 == "url:" && $2 == (url "${SUB_ID}?provider=1") {
+        print "    url: https://${DOMAIN}/${SUB_PATH}/${SUB_ID}?provider=1"
+        replaced++; next
+      }
+      { print }
+      END { if (replaced != 1) exit 1 }
+    ' "$tpl" >"$work/stock.yaml" || fail 'The installed Clash provider URL is not the expected URL.'
+    native_clash_rules "$work/stock.yaml" "$work/clash-native.yaml" ||
+        fail 'The Clash template differs from the supported revision. Review local customizations first.'
+}
+
+# Add a main-site regex before the shared include. nginx uses the first matching
+# regex. Keep the legacy handler available for rollback and leave diagnostics alone.
+# There is no new location on the REALITY virtual host.
+render_site() {
+    local state=$1 file=$2 route=mihomo
+    if [[ $state == native ]]; then route="(mihomo|$sub_path)"; fi
+    {
+        echo '# BEGIN 3x-ui-pro native Clash maps'
+        _nginx_native_clash_maps
+        echo '# END 3x-ui-pro native Clash maps'
+    } >"$work/maps"
     cat >"$work/location" <<EOF
     # BEGIN 3x-ui-pro native Clash ($state)
     location ~ "^/$route/[^/]+\$" {
@@ -348,12 +392,7 @@ prepare_profiles() {
     build_profile
     cp -p -- "$site" "$work/original.site"
     cp -- "$work/live.json" "$work/original.json"
-    jq -ncS --rawfile rules "$work/clash-native.yaml" --arg url "https://$domain/mihomo/" \
-        --arg agent "$agent_regex" '{
-         subClashEnable:"true", subClashPath:"/mihomo/", subClashURI:$url,
-         subClashAutoDetect:"false", subClashUserAgentRegex:$agent,
-         subClashEnableRouting:"true", subClashRules:$rules
-        }' >"$work/staged.json"
+    native_clash_settings "$work/clash-native.yaml" false >"$work/staged.json"
     if (( legacy )); then
         cp "$work/staged.json" "$work/native.json"
     else
@@ -644,7 +683,7 @@ check_phase() {
     case $phase in
         original) plan ;;
         staged) test_site "$snapshot/native.site" ;;
-        native) test_site "$snapshot/original.site" ;;
+        native) if [[ -n $snapshot ]]; then test_site "$snapshot/original.site"; fi ;;
     esac
     log "Current phase: $phase. No changes applied."
 }
@@ -686,6 +725,7 @@ main() {
     check_panel_site
     read_clash "$work/live.json"
     read_phase
+    check_clash_routes
 
     # Recovery can replace a broken live site with a validated snapshot.
     if [[ $mode != --rollback ]]; then
