@@ -131,7 +131,7 @@ inspect_panel() {
     [[ $version =~ ^(x-ui[[:blank:]]+)?v?((0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2})$ ]] ||
         fail 'Expected a stable 3x-ui version in major.minor.patch format.'
     printf '%s\n' 3.12.0 "${BASH_REMATCH[2]}" | sort -VC ||
-        fail 'This add-on requires 3x-ui v3.12.0 or later. Run x-ui-migrate.sh first.'
+        fail 'This add-on requires 3x-ui v3.12.0 or later.'
     case $(uname -m) in
         x86_64|amd64) xray=/usr/local/x-ui/bin/xray-linux-amd64 ;;
         aarch64|arm64) xray=/usr/local/x-ui/bin/xray-linux-arm64 ;;

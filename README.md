@@ -2,7 +2,7 @@
 
 Set up [3x-ui](https://github.com/MHSanaei/3x-ui) and Xray on one server with two domains and automatic HTTPS.
 
-[New server](#installation) · [Existing server](#migration) · [Optional tools](#optional-tools) · [Backup and recovery](#backup-and-recovery)
+[Installation](#installation) · [Optional tools](#optional-tools) · [Backup and recovery](#backup-and-recovery)
 
 | Included | What you get |
 | --- | --- |
@@ -12,7 +12,7 @@ Set up [3x-ui](https://github.com/MHSanaei/3x-ui) and Xray on one server with tw
 | Subscriptions | 3x-ui serves a web page to browsers and a native YAML profile with embedded nodes to Clash, Mihomo or Stash on the same link. |
 | Diagnostics | Sign in for browser speed tests and MTR route tracing. |
 
-New installations default to the [latest stable 3x-ui release](https://github.com/MHSanaei/3x-ui/releases/latest). Migration always selects that release. Both verify the archive's SHA-256 checksum. Run commands as **root** in Bash with `curl` installed.
+The installer defaults to the [latest stable 3x-ui release](https://github.com/MHSanaei/3x-ui/releases/latest) and verifies the archive's SHA-256 checksum. Run commands as **root** in Bash with `curl` installed.
 
 ## Installation
 
@@ -34,7 +34,7 @@ If installation fails after a UFW change, the installer restores the saved polic
 
 **First connection** — Save the login details and diagnostics URL. Sign in, create a client and import its subscription link into your app.
 
-**Native Clash** is enabled on new installations. Use the regular subscription link or `https://panel.example.com/mihomo/<subscription-id>` with your own domain and ID. Treat both links as credentials. The installer checks the routes without creating a test client. After creating a client, you can run `bash x-ui-clash.sh --verify` to check the profile and the original link locally.
+**Native Clash** is enabled on new installations. Use the regular subscription link or `https://panel.example.com/mihomo/<subscription-id>` with your own domain and ID. Treat both links as credentials. The installer checks the routes without creating a test client. After importing the profile, test each connection in your app.
 
 The installer verifies the downloaded [Clash template](assets/clash/clash.yaml) and saves its DNS, seven groups and 13 rule providers in the panel's Clash routing settings. Unmatched traffic uses `DIRECT`. The profile disables LAN sharing and includes the client's nodes directly. Enable automatic profile updates in your app to receive changes to the node list. The server suggests a one-hour refresh interval. Later edits to the source template do not update installed profiles.
 
@@ -47,7 +47,7 @@ curl -fsSLO https://raw.githubusercontent.com/kama91/3x-ui-pro/main/x-ui-install
   bash x-ui-install.sh -version 3.12.0
 ```
 
-Use `-version 3.11.0` only as a temporary fallback. It lacks [later security fixes](https://github.com/MHSanaei/3x-ui/releases/tag/v3.12.0). Native Clash is included, but the separate Clash, Telegram and watchdog tools require at least v3.12.0.
+Use `-version 3.11.0` only as a temporary fallback. It lacks [later security fixes](https://github.com/MHSanaei/3x-ui/releases/tag/v3.12.0). Native Clash is included. The Telegram and watchdog tools require at least v3.12.0.
 
 ### Add WS or gRPC routes
 
@@ -69,19 +69,6 @@ curl -fsSLO https://raw.githubusercontent.com/kama91/3x-ui-pro/main/x-ui-install
 
 Run it again after changing, disabling or deleting a route. The command reads the panel database, checks Xray listeners, validates the proposed nginx configuration and reloads nginx only when the routes change. It leaves UFW and the database untouched. It refuses to overwrite a customized snippet and restores the previous snippet if activation fails.
 
-## Migration
-
-For an existing two-domain setup from this project, take a server snapshot and [check compatibility](x-ui-migrate.sh). The check looks up the latest release on GitHub without downloading the archive.
-
-```bash
-curl -fsSLO https://raw.githubusercontent.com/kama91/3x-ui-pro/main/x-ui-migrate.sh &&
-  bash x-ui-migrate.sh --check
-```
-
-If the check passes, pause panel edits and run `bash x-ui-migrate.sh --apply`. Save the backup ID. Clients may briefly disconnect, but accounts, domains and subscription links stay the same.
-
-Migration preserves the installed Clash mode. Older installations using a template and `?provider=1` can switch separately using the optional tool below.
-
 ## Optional tools
 
 For Telegram and watchdog setup, use a temporary `admin` API token and revoke it afterward.
@@ -89,28 +76,11 @@ For Telegram and watchdog setup, use a temporary `admin` API token and revoke it
 <details>
 <summary><b>AdGuard Home</b> — DNS-over-HTTPS on the panel domain</summary>
 
-On new installations, [AdGuard Home](x-ui-adguard.sh) works alongside native Clash. On older installations, install AdGuard before running `x-ui-clash.sh --stage`. Use `https://panel.example.com/dns-query` with your own panel domain.
+[AdGuard Home](x-ui-adguard.sh) works alongside native Clash. Use `https://panel.example.com/dns-query` with your own panel domain.
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/kama91/3x-ui-pro/main/x-ui-adguard.sh)
 ```
-
-</details>
-
-<details>
-<summary><b>Clash / Mihomo</b> — verify profiles or switch an older installation</summary>
-
-Use the [Clash tool](x-ui-clash.sh) for 3x-ui v3.12.0 or later.
-
-```bash
-curl -fsSLO https://raw.githubusercontent.com/kama91/3x-ui-pro/main/x-ui-clash.sh &&
-  bash x-ui-clash.sh --check
-```
-
-- **New native installation** — Only `--check` and `--verify` apply. There is no separate Clash migration snapshot.
-- **Older template installation** — Run `bash x-ui-clash.sh --stage` to enable `/mihomo/<subscription-id>` alongside existing links. Run `bash x-ui-clash.sh --verify` and test the profile in your app before running `bash x-ui-clash.sh --switch`. Use `bash x-ui-clash.sh --rollback` to undo this transition.
-
-Use an active test subscription for `--verify` and `--switch`. Enter its ID only at the hidden prompt. Verification checks the subscription response, headers and profile structure. Test each connection in your client separately.
 
 </details>
 
@@ -162,8 +132,7 @@ curl -fsSLO https://raw.githubusercontent.com/kama91/3x-ui-pro/main/assets/backu
 <details>
 <summary><b>Roll back changes or uninstall</b></summary>
 
-- **Add-ons** — If Clash, MTProto or the watchdog blocks migration or recovery, run its script with `--rollback`. Detach extra Telegram clients first.
-- **Migration** — `bash x-ui-migrate.sh --rollback BACKUP_ID` restores the saved database and files. Renewal-only backups restore just the renewal jobs and hook.
+- **Add-ons** — To undo MTProto or watchdog setup, run the corresponding script with `--rollback`. Detach extra Telegram clients first.
 - **Uninstall** — Take a snapshot and roll back add-ons. Run `x-ui-adguard.sh` if installed, then `x-ui-install.sh`, each with `-uninstall y`. This deletes panel data.
 
 </details>

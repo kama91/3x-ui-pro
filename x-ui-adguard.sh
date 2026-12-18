@@ -8,8 +8,6 @@
 # Usage:
 #   bash x-ui-adguard.sh                # install / repair
 #   bash x-ui-adguard.sh -uninstall y   # remove AdGuard Home + nginx config
-#
-# Run before staging native Clash. Its rollback snapshot includes the panel site.
 set +x
 set -Eeuo pipefail
 
@@ -46,7 +44,7 @@ lock_maintenance() {
     flock -n 9 || die 'Another 3x-ui maintenance task is running.'
     [[ ! -e /var/lib/3x-ui-pro-update.pending ]] || die 'Resolve the unfinished panel upgrade first.'
     [[ ! -e /var/backups/3x-ui-pro-clash/current ]] ||
-        die 'Roll back the native Clash migration before changing the panel site.'
+        die 'A legacy Clash snapshot covers the panel site. Use the original tool to roll it back first.'
 }
 
 # Both panel templates terminate TLS on 7443. Only the hardened one binds

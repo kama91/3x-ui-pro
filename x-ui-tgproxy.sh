@@ -95,7 +95,7 @@ layout() {
     [[ $version =~ ^(x-ui[[:blank:]]+)?v?((0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2})$ ]] ||
         fail 'Expected a stable 3x-ui version in major.minor.patch format.'
     printf '%s\n' 3.12.0 "${BASH_REMATCH[2]}" | sort -VC ||
-        fail 'This add-on requires 3x-ui v3.12.0 or later. Run x-ui-migrate.sh first.'
+        fail 'This add-on requires 3x-ui v3.12.0 or later.'
     pid=$(systemctl show -p MainPID --value x-ui)
     [[ $pid =~ ^[1-9][0-9]*$ && $(readlink "/proc/$pid/exe") == "$app" ]] ||
         fail 'Expected the standard running x-ui service.'
@@ -203,7 +203,7 @@ render_stream() {
         3490f8eae43abe273b76ba9f066e68a3cd5be6403291a6eac825cd3bbc7e1b57) ;;
         9a91900c490498ee2fcb3edabfe300125cef58440fcdfce2f96ba5313f96b233|\
         4d1d8b8641a85c738ae827d5230fe78dcc73524666d3e2762cf435e7aa5af8cc)
-            log 'Legacy SNI routing detected. Consider running x-ui-migrate.sh before enabling MTProto.' ;;
+            log 'Legacy SNI routing detected. Review the nginx stream configuration before enabling MTProto.' ;;
         *) fail 'Unknown nginx stream layout. No existing routes will be overwritten.' ;;
     esac
     awk -v sni="$sni" -v port="$port" -v drop="$fallback" '

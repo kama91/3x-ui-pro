@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # Fresh two-domain installation and managed nginx routes on Debian or Ubuntu.
-# Keep shared functions in sync with x-ui-migrate.sh.
 set +x
 set -Eeuo pipefail
 shopt -s inherit_errexit
@@ -82,10 +81,10 @@ bash x-ui-install.sh [-subdomain panel.example.com] [-reality_domain reality.exa
 bash x-ui-install.sh --sync-routes
 bash x-ui-install.sh -uninstall y
 
-Use x-ui-migrate.sh to upgrade an existing installation.
+Both installation modes require a clean server.
 Native Clash profiles include the panel's nodes and the project's routing rules.
 -version defaults to the latest stable release. A verified version also accepts a leading v.
-v3.11.0 lacks later fixes and requires an upgrade before using Clash, MTProto or watchdog tools.
+v3.11.0 lacks later fixes. MTProto and watchdog require v3.12.0 or later.
 --archive verifies a local copy against the SHA-256 for the selected release and architecture.
 --allow-dns-mismatch permits other IPs for verified NAT setups. Both domains must still resolve.
 --sync-routes updates nginx from local WS/gRPC inbounds on a native installation.
@@ -185,7 +184,7 @@ check_addon_state() {
     local dir
     for dir in "$tg_vault" "$clash_vault" /var/backups/3x-ui-pro-watchdog; do
         if [[ -e $dir/current || -L $dir/current ]]; then
-            die "A full database replacement or migration would invalidate an active add-on snapshot. Review $dir/current first."
+            die "Replacing the database would invalidate an active add-on snapshot. Review $dir/current first."
         fi
     done
 }
@@ -209,7 +208,7 @@ resolve_install_release() {
     TARGET_VERSION=$requested_version
     readonly TARGET_VERSION RELEASE_SHA256
     if [[ $TARGET_VERSION == 3.11.0 ]]; then
-        log 'WARNING: v3.11.0 lacks later security fixes. Upgrade before using the Clash, MTProto or watchdog tools.'
+        log 'WARNING: v3.11.0 lacks later security fixes. MTProto and watchdog require v3.12.0 or later.'
     fi
 }
 
@@ -707,8 +706,7 @@ native_clash_valid() {
 }
 
 check_native_clash_settings() {
-    # Allow operators to edit the routing profile in the panel. Never overwrite
-    # these settings on upgrade or accept missing or duplicate managed keys.
+    # Allow edits to the routing profile in the panel. Reject missing or duplicate managed keys.
     if ! _upgrade_db_read "$1" <<'SQL' | native_clash_valid
 SELECT CASE WHEN count(*)=7 AND count(DISTINCT key)=7 THEN json_group_object(key,value) ELSE '{}' END
 FROM settings WHERE key IN ('subClashEnable','subClashPath','subClashURI','subClashRules',
@@ -1521,7 +1519,7 @@ check_clash() {
         check_native_clash_settings "$db"
         # A fresh database has no clients. A registered subscription handler
         # returns 404 with its no-cache headers for an unknown ID. Require the
-        # native nginx location too. Test real nodes separately with --verify.
+        # native nginx location too.
         for path in "mihomo/$token" "$sub_path/$token" "$sub_path/$token?provider=1"; do
             status=$(curl -q --silent --noproxy '*' --max-time 5 --resolve "$domain:443:127.0.0.1" \
                 -A 'Clash' -D "$stage/probe.headers" -o /dev/null -w '%{http_code}' --config - \
@@ -1629,7 +1627,7 @@ require_absent() {
     local file
     for file in "$@"; do
         [[ ! -e $file && ! -L $file ]] ||
-            die "Found an existing installation or conflicting file: $file. Review it before proceeding. For migration, use x-ui-migrate.sh."
+            die "Found an existing installation or conflicting file: $file. Review it before proceeding."
     done
 }
 
@@ -1947,7 +1945,7 @@ prepare_assets() {
     fetch_asset diagnostics/mtr-backend.py "$stage/backend"
     sed -e "s|__DIAG_PATH__|/$panel_path/diag/|g" -e "s|__SERVER_DOMAIN__|$domain|g" \
         -e "s|__SERVER_IP__|$panel_address|g" "$stage/index" >"$stage/html"
-    # The migration script only renders a helper for the exact reviewed SHA-256 digest.
+    # Only render the helper when the backend matches the reviewed SHA-256 digest.
     render_diagnostics "$stage/html" "$stage/backend"
     [[ -s $stage/helper ]] || die 'Unrecognized MTR backend checksum.'
     cat >"$stage/mtr-backend.service" <<EOF

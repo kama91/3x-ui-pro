@@ -6,27 +6,25 @@ This repository contains Bash scripts for a two-domain 3x-ui installation. [READ
 
 | File | Responsibility |
 | --- | --- |
-| [x-ui-install.sh](x-ui-install.sh) | Fresh installation. Installs the latest stable 3x-ui release and hardened nginx sites on a clean server, configures Certbot, cron and UFW, and downloads assets from `GITHUB_RAW`. |
-| [x-ui-migrate.sh](x-ui-migrate.sh) | In-place migration to the latest stable 3x-ui release, nginx configuration, service hardening, certificate renewal and rollback. |
-| [x-ui-clash.sh](x-ui-clash.sh) | Stages, verifies, switches and rolls back native Clash subscriptions. |
+| [x-ui-install.sh](x-ui-install.sh) | Installs 3x-ui and hardened nginx sites on a clean server, configures native Clash, Certbot, cron and UFW, and downloads assets from `GITHUB_RAW`. Also manages WS and gRPC routes with `--sync-routes`. |
 | [x-ui-tgproxy.sh](x-ui-tgproxy.sh) | Manages MTProto through the local panel API and nginx stream routing. SQLite access is read-only. |
 | [x-ui-watchdog.sh](x-ui-watchdog.sh) | Enables the built-in Xray tunnel monitor via a loopback Mixed inbound and a systemd override. Uses the local panel API for changes and reads SQLite only. |
 | [x-ui-adguard.sh](x-ui-adguard.sh) | Adds DNS-over-HTTPS and the AdGuard admin route to the original or hardened panel vhost. |
-| [assets/backup/x-ui-backup.sh](assets/backup/x-ui-backup.sh) | Creates and restores standalone archives. The migration script has its own recovery format. |
+| [assets/backup/x-ui-backup.sh](assets/backup/x-ui-backup.sh) | Creates and restores standalone archives. |
 
-The original subscription generator uses [clash.yaml](assets/clash/clash.yaml) and [mtr-backend.py](assets/diagnostics/mtr-backend.py). The same backend serves [diagnostics](assets/diagnostics/index.html). The installer also downloads files from `assets/diagnostics/librespeed/` and `assets/fake-sites/`. Local asset changes take effect only when the configured download source serves them.
+The installer imports DNS and routing rules from [clash.yaml](assets/clash/clash.yaml) for native Clash subscriptions. [mtr-backend.py](assets/diagnostics/mtr-backend.py) serves [diagnostics](assets/diagnostics/index.html). The installer also downloads files from `assets/diagnostics/librespeed/` and `assets/fake-sites/`. Local asset changes take effect only when the configured download source serves them.
 
 ## Preserve compatibility
 
 - Keep shell code, prompts, comments and documentation in English. Use LF line endings and preserve executable modes.
-- Keep fresh installation and in-place migrations separate. Both package modes must refuse an existing installation. Use `x-ui-migrate.sh` for migrations.
-- Preserve user accounts, subscriptions, inbound IDs, client settings, domains and paths during migrations. Scope database writes to managed fields. Keep backup, validation and rollback paths in sync with every change.
-- Review nginx changes across all scripts. The migration script fingerprints normalized installer templates. Clash checks its template digest and panel routes. MTProto checks the stream layout. AdGuard supports both public and loopback `7443` listeners. Review template differences before changing any expected digest.
-- Maintain the shared `/run/3x-ui-pro-update.lock` and the separate backup directories for the migration script, Clash, MTProto and watchdog. A full database restore can invalidate add-on snapshots.
+- Both package modes must refuse an existing installation. Keep `--sync-routes` read-only for the panel database.
+- Preserve user accounts, subscriptions, inbound IDs, client settings, domains and paths on existing installations. Scope database writes to managed fields. Keep backup, validation and rollback paths in sync with every change.
+- Review nginx changes across all scripts. The installer checks the Clash template digest and panel routes. MTProto checks the stream layout. AdGuard supports both public and loopback `7443` listeners. Review template differences before changing any expected digest.
+- Maintain the shared `/run/3x-ui-pro-update.lock`, the separate MTProto and watchdog backup directories and the checks for existing recovery state. A full database restore can invalidate add-on snapshots.
 - When changing the target release, verify both architecture digests, archive layout, SQLite schema, systemd units and panel API calls. Check the version guards in all add-ons.
 - Use placeholders in examples. Keep credentials, private keys, subscription IDs, tokens, proxy links and database copies out of commits and logs.
 
-Maintain shared Bash functions in `x-ui-migrate.sh`. Copy changes into the corresponding marked sections of each standalone script and commit them together so a fresh server can download just one script.
+Keep `_nginx_limit_zones` and `_nginx_headers` identical in `x-ui-install.sh` and `x-ui-adguard.sh`. Commit changes to those functions together so each script remains standalone.
 
 ## Verification
 
@@ -40,7 +38,7 @@ for script in x-ui-*.sh assets/backup/x-ui-backup.sh; do
 done
 ```
 
-Compare the marked shared functions with their definitions in `x-ui-migrate.sh` and review template compatibility across scripts.
+Compare the shared nginx functions in the installer and AdGuard scripts and review template compatibility across scripts.
 
 Check relative Markdown links and compare documented options with the argument parsers. Report which checks ran and whether service behavior was tested.
 

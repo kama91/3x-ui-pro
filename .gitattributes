@@ -4,7 +4,5 @@
 /x-ui-install.sh text eol=lf
 /x-ui-adguard.sh text eol=lf
 /assets/backup/x-ui-backup.sh text eol=lf
-/x-ui-migrate.sh text eol=lf
-/x-ui-clash.sh text eol=lf
 /x-ui-tgproxy.sh text eol=lf
 /x-ui-watchdog.sh text eol=lf
