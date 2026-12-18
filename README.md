@@ -56,9 +56,11 @@ On a native installation, create or clone a local inbound in the panel. Keep the
 | Transport | Example port | Field | Example value |
 | --- | --- | --- | --- |
 | VLESS over WebSocket | 25001 | Path | `/25001/example-ws` |
-| Trojan over gRPC | 25002 | Service Name | `/25002/example-grpc` |
+| Trojan over gRPC | 25002 | Service Name | `g25002-example-grpc` |
 
-Use letters, digits, `_` or `-` after the second slash. Set the WS Host or gRPC Authority to the panel domain. In **Hosts**, associate the new inbound with the panel domain, port `443` and TLS. Enable the inbound and apply the panel changes. Then sync the routes from the server.
+Use letters, digits, `_` or `-` for the name after the port separator. For gRPC, use `g<port>-<name>` with no slashes and keep **Multi Mode** off. Set the WS Host or gRPC Authority to the panel domain. In **Hosts**, select the panel domain, port `443` and TLS. For WS, set ALPN to `http/1.1` only.
+
+New installations set `sockopt.trustedXForwardedFor` to `["X-Real-IP"]` for these two loopback transports. Use the same setting for new routes only behind the managed nginx proxy, which overwrites both IP headers. Enable the inbound, apply the panel changes and sync the routes from the server.
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/kama91/3x-ui-pro/main/x-ui-install.sh &&
