@@ -16,31 +16,41 @@ The installer defaults to the [latest stable 3x-ui release](https://github.com/M
 
 ## Installation
 
-- **Clean server** — Debian 12/13 or Ubuntu 24.04/26.04 with systemd (amd64 or arm64).
+- **Server** — Debian 12/13 or Ubuntu 24.04/26.04 with systemd (amd64 or arm64).
+- **Apache** — Use a dedicated server. The installer stops Apache and disables its autostart so nginx can use ports 80 and 443. Apache packages and configuration stay installed.
 - **DNS** — Point two domains or subdomains to the server, such as `panel.example.com` and `reality.example.com`.
 - **Firewall** — Open TCP 443 and 80. Keep 80 open for certificate renewal. Check SSH access before the installer enables UFW.
 
-[The installer](x-ui-install.sh) asks for the panel domain first, then the REALITY domain. Omit `https://`.
+Run [the installer](x-ui-install.sh) for an initial installation or to reinstall. For a new database, enter the panel domain first, then the REALITY domain. Omit `https://`.
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/kama91/3x-ui-pro/main/x-ui-install.sh)
 ```
 
-The installer shows six steps. Set `NO_COLOR=1` for plain terminal output. Before changing UFW it resolves both domains with the server's resolver and checks every A and AAAA address against local addresses and the detected public IP. It makes one HTTPS request to [ipwho.is](https://ipwhois.io/documentation) for the public IP and country flag. The request omits both domains. If the lookup fails, the installer uses local addresses and 🌐.
+The installer handles dependencies automatically. Use `-install n` to skip this step if all required packages are already installed, including `apache2-utils`, `sqlite3`, `python3` and `logrotate`.
 
-If the server is behind NAT and the public address differs, verify forwarding for both domains on TCP 80 and 443 before passing `--allow-dns-mismatch`. Both names must still resolve. This check cannot confirm public reachability.
+**First connection** — Save the **X-UI Secure Panel** link, username, password and **Network Diagnostics** link shown at the end of installation. If you redirected the output, retrieve these details from `/root/3x-ui-pro-credentials` and delete the file after saving them securely.
 
-If installation fails after a UFW change, the installer restores the saved policy, IPv4 and IPv6 rules and active or inactive state. If UFW changed independently or recovery fails, review the private backup at the path printed by the installer. Installed packages and issued certificates remain.
+Sign in, create a client and import its private subscription link into your app. In Clash, Mihomo or Stash, enable automatic profile updates.
 
-**First connection** — Save the login details and diagnostics URL. Sign in, create a client and import its subscription link into your app.
+The installer disables the default nginx site and sets daily log rotation with 14 days of history for all nginx sites.
 
-**Native Clash** is enabled on new installations. Use the regular subscription link or `https://panel.example.com/mihomo/<subscription-id>` with your own domain and ID. Treat both links as credentials. The installer checks the routes without creating a test client. After importing the profile, test each connection in your app.
+### Reinstall or retry
 
-The installer verifies the downloaded [Clash template](assets/clash/clash.yaml) and saves its DNS, seven groups and 13 rule providers in the panel's Clash routing settings. Unmatched traffic uses `DIRECT`. The profile disables LAN sharing and includes the client's nodes directly. Enable automatic profile updates in your app to receive changes to the node list. The server suggests a one-hour refresh interval. Later edits to the source template do not update installed profiles.
+Run the same command again. If the installer finds an existing database, it asks what to do before replacing any files.
+
+| Choice | Result |
+| --- | --- |
+| **1 — Keep** | Reinstall 3x-ui with your existing login, clients, subscriptions, settings and domains. |
+| **2 — Start from scratch** | Create a new database and login. Enter both domains again. Old client links stop working. Set up Telegram and the watchdog again if needed. |
+
+Before replacing an existing database or customized files, the installer saves a backup under `/var/backups/3x-ui-pro-reinstall.XXXXXXXX/` and prints its location. Keep this unencrypted backup private.
+
+If installation fails, the installer tries to restore the previous files, services (including Apache) and firewall settings. Packages and certificates remain. If automatic recovery fails, follow the printed recovery paths. Stop the panel before restoring the database and keep all files in the backup's `etc/x-ui/` directory together. For a full server backup, see [Backup and recovery](#backup-and-recovery).
 
 ### Choose a release
 
-If the latest release causes problems, select a verified version on a **clean server**. Both `3.12.0` and `3.11.0` accept a leading `v`. These versions use checksums stored in the installer for amd64 and arm64. To supply the matching archive, add `--archive /absolute/path/to/release.tar.gz`. The installer never downgrades automatically.
+If the latest release causes problems, select a verified version. Both `3.12.0` and `3.11.0` accept a leading `v`. These versions use checksums stored in the installer for amd64 and arm64. To supply the matching archive, add `--archive /absolute/path/to/release.tar.gz`. Avoid running an older release against a database created by a newer version.
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/kama91/3x-ui-pro/main/x-ui-install.sh &&
@@ -49,25 +59,14 @@ curl -fsSLO https://raw.githubusercontent.com/kama91/3x-ui-pro/main/x-ui-install
 
 Use `-version 3.11.0` only as a temporary fallback. It lacks [later security fixes](https://github.com/MHSanaei/3x-ui/releases/tag/v3.12.0). Native Clash is included. The Telegram and watchdog tools require at least v3.12.0.
 
-### Add WS or gRPC routes
+### Sync WebSocket and gRPC routes
 
-On a native installation, create or clone a local inbound in the panel. Keep the default tag, set **Listen** to `127.0.0.1` and choose a free port from `10000` through `59151`. Select `none` for inbound security. Use the same port in the path or service name.
-
-| Transport | Example port | Field | Example value |
-| --- | --- | --- | --- |
-| VLESS over WebSocket | 25001 | Path | `/25001/example-ws` |
-| Trojan over gRPC | 25002 | Service Name | `g25002-example-grpc` |
-
-Use letters, digits, `_` or `-` for the name after the port separator. For gRPC, use `g<port>-<name>` with no slashes and keep **Multi Mode** off. Set the WS Host or gRPC Authority to the panel domain. In **Hosts**, select the panel domain, port `443` and TLS. For WS, set ALPN to `http/1.1` only.
-
-New installations set `sockopt.trustedXForwardedFor` to `["X-Real-IP"]` for these two loopback transports. Use the same setting for new routes only behind the managed nginx proxy, which overwrites both IP headers. Enable the inbound, apply the panel changes and sync the routes from the server.
+After adding, changing, disabling or deleting a WebSocket or gRPC inbound, apply the changes in the panel. Then run this command on the server to update nginx.
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/kama91/3x-ui-pro/main/x-ui-install.sh &&
   bash x-ui-install.sh --sync-routes
 ```
-
-Run it again after changing, disabling or deleting a route. The command reads the panel database, checks Xray listeners, validates the proposed nginx configuration and reloads nginx only when the routes change. It leaves UFW and the database untouched. It refuses to overwrite a customized snippet and restores the previous snippet if activation fails.
 
 ## Optional tools
 
@@ -133,6 +132,6 @@ curl -fsSLO https://raw.githubusercontent.com/kama91/3x-ui-pro/main/assets/backu
 <summary><b>Roll back changes or uninstall</b></summary>
 
 - **Add-ons** — To undo MTProto or watchdog setup, run the corresponding script with `--rollback`. Detach extra Telegram clients first.
-- **Uninstall** — Take a snapshot and roll back add-ons. Run `x-ui-adguard.sh` if installed, then `x-ui-install.sh`, each with `-uninstall y`. This deletes panel data.
+- **Uninstall** — Take a snapshot and roll back add-ons. Run `x-ui-adguard.sh` if installed, then `x-ui-install.sh`, each with `-uninstall y`. This deletes panel data and leaves nginx and its log rotation in place.
 
 </details>

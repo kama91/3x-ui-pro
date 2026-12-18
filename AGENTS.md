@@ -6,7 +6,7 @@ This repository contains Bash scripts for a two-domain 3x-ui installation. [READ
 
 | File | Responsibility |
 | --- | --- |
-| [x-ui-install.sh](x-ui-install.sh) | Installs 3x-ui and hardened nginx sites on a clean server, configures native Clash, Certbot, cron and UFW, and downloads assets from `GITHUB_RAW`. Also manages WS and gRPC routes with `--sync-routes`. |
+| [x-ui-install.sh](x-ui-install.sh) | Installs or reinstalls 3x-ui and hardened nginx sites, configures native Clash, Certbot, cron and UFW, and downloads assets from `GITHUB_RAW`. Also manages WS and gRPC routes with `--sync-routes`. |
 | [x-ui-tgproxy.sh](x-ui-tgproxy.sh) | Manages MTProto through the local panel API and nginx stream routing. SQLite access is read-only. |
 | [x-ui-watchdog.sh](x-ui-watchdog.sh) | Enables the built-in Xray tunnel monitor via a loopback Mixed inbound and a systemd override. Uses the local panel API for changes and reads SQLite only. |
 | [x-ui-adguard.sh](x-ui-adguard.sh) | Adds DNS-over-HTTPS and the AdGuard admin route to the original or hardened panel vhost. |
@@ -17,8 +17,8 @@ The installer imports DNS and routing rules from [clash.yaml](assets/clash/clash
 ## Preserve compatibility
 
 - Keep shell code, prompts, comments and documentation in English. Use LF line endings and preserve executable modes.
-- Both package modes must refuse an existing installation. Keep `--sync-routes` read-only for the panel database.
-- Preserve user accounts, subscriptions, inbound IDs, client settings, domains and paths on existing installations. Scope database writes to managed fields. Keep backup, validation and rollback paths in sync with every change.
+- Both package modes support reinstallation. When a database exists, ask whether to keep it or start over. Keep `--sync-routes` read-only for the panel database.
+- Preserve user accounts, subscriptions, inbound IDs, client settings, domains and paths unless the operator chooses a new database. Scope database writes to managed fields. Keep backup, validation and rollback paths in sync with every change.
 - Review nginx changes across all scripts. The installer checks the Clash template digest and panel routes. MTProto checks the stream layout. AdGuard supports both public and loopback `7443` listeners. Review template differences before changing any expected digest.
 - Maintain the shared `/run/3x-ui-pro-update.lock`, the separate MTProto and watchdog backup directories and the checks for existing recovery state. A full database restore can invalidate add-on snapshots.
 - When changing the target release, verify both architecture digests, archive layout, SQLite schema, systemd units and panel API calls. Check the version guards in all add-ons.

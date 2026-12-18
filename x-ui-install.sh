@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fresh two-domain installation and managed nginx routes on Debian or Ubuntu.
+# Two-domain installation, reinstallation and managed nginx routes.
 set +x
 set -Eeuo pipefail
 shopt -s inherit_errexit
@@ -15,52 +15,39 @@ readonly app=/usr/local/x-ui
 readonly units=/etc/systemd/system
 readonly ngx=/etc/nginx
 readonly diag=/var/www/diagnostics
+readonly cover_root=/var/www/html/3x-ui-pro
 readonly helper=/usr/local/lib/3x-ui-pro/mtr-backend.py
 readonly deploy_hook=/etc/letsencrypt/renewal-hooks/deploy/90-3x-ui-pro
-readonly marker=/var/lib/3x-ui-pro-update.pending
 readonly reject_socket=/run/3x-ui-pro-reject.sock
-readonly tg_vault=/var/backups/3x-ui-pro-tgproxy
-readonly clash_vault=/var/backups/3x-ui-pro-clash
 readonly agent_regex='(?i)(clash|mihomo|rabbit-hole|stash|surfboard)'
 readonly credentials=/root/3x-ui-pro-credentials
 readonly tuning=/etc/sysctl.d/90-3x-ui-pro.conf
+readonly backup_root=/var/backups
 
-# Command-line options
-requested_version=latest
-local_archive=''
-packages=y
-uninstall=n
-sync_routes=0
-allow_dns_mismatch=0
-domain=''
-reality_domain=''
-panel_address=''
-country_code=''
+# Command-line options and installation choices
+requested_version=latest local_archive=''
+packages=y uninstall=n sync_routes=0
+domain='' reality_domain=''
+reinstall=0 old_domain='' old_reality_domain=''
+keep_db=0 db_selected=0
 
-# The EXIT trap restores nginx first and removes panel files only after deployment begins.
-stage=''
-tmp_file=''
-rollback_scope=none
-firewall_pending=0
-firewall_enabling=0
-firewall_initial=''
-firewall_backup=''
-firewall_original=''
-firewall_expected=''
+# File and service state for the EXIT trap
+stage='' previous='' tmp_file=''
+rollback_scope=none save_previous=0 cron_pending=0
+declare -a targets=()
+declare -A was_active=() was_enabled=()
+declare -A changes=() modes=()
+firewall_pending=0 firewall_enabling=0
+firewall_initial='' firewall_backup='' firewall_original='' firewall_expected=''
 readonly -a firewall_files=(/etc/default/ufw /etc/ufw/ufw.conf /etc/ufw/{user,user6,after,after6}.rules)
 
-# Values shared by database setup, nginx rendering and startup checks
-arch=''
-mtr_backend_port=''
-ws_port='' ws_path=''
-trojan_port='' trojan_path=''
-xhttp_path=''
-bind_change=0
-native_clash=1
-cron_change=0
+# Panel settings and nginx routes
+arch='' panel_address='' country_code='' legacy_diag=''
+mtr_backend_port='' panel_port='' sub_port=''
+ws_port='' ws_path='' trojan_port='' trojan_path='' xhttp_path=''
+bind_change=0 native_clash=1
+declare -a managed_tcp_ports=() managed_ids=() routes=() xhttp=()
 declare -A src=() dst=()
-declare -A changes=() modes=()
-declare -a active_ports=()
 
 log() { printf '%s\n' "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
@@ -81,14 +68,19 @@ bash x-ui-install.sh [-subdomain panel.example.com] [-reality_domain reality.exa
 bash x-ui-install.sh --sync-routes
 bash x-ui-install.sh -uninstall y
 
-Both installation modes require a clean server.
+Both installation modes recognize an earlier installation by this script.
+Both modes stop Apache and disable its autostart so nginx can use ports 80 and 443.
+If a database exists, choose 1 to keep it or 2 to start over with a private backup.
+Keeping the database also keeps its domains, paths, accounts and subscriptions.
 Native Clash profiles include the panel's nodes and the project's routing rules.
 -version defaults to the latest stable release. A verified version also accepts a leading v.
 v3.11.0 lacks later fixes. MTProto and watchdog require v3.12.0 or later.
 --archive verifies a local copy against the SHA-256 for the selected release and architecture.
---allow-dns-mismatch permits other IPs for verified NAT setups. Both domains must still resolve.
+--allow-dns-mismatch is accepted for compatibility. DNS lookups never block installation.
 --sync-routes updates nginx from local WS/gRPC inbounds on a native installation.
--install n skips package installation. Assets and certificates still require Internet access.
+-install n skips package installation. A new database requires sqlite3 and htpasswd (apache2-utils).
+nginx log rotation requires logrotate and keeps 14 days of logs.
+Assets and certificates still require Internet access.
 -ONLY_CF_IP_ALLOW n is accepted for compatibility. Cloudflare-only access is unsupported.
 -uninstall y deletes the managed panel, database, nginx routes and site files.
 HELP
@@ -99,7 +91,7 @@ parse_arguments() {
     while (( $# )); do
         case "$1" in
             -h|--help) usage; exit 0 ;;
-            --allow-dns-mismatch) allow_dns_mismatch=1; shift; continue ;;
+            --allow-dns-mismatch) shift; continue ;;
             --sync-routes)
                 (( count == 1 )) || die 'Run --sync-routes separately.'
                 sync_routes=1
@@ -131,7 +123,6 @@ parse_arguments() {
 }
 
 # File checks and atomic writes
-# BEGIN shared quiet plain private_dir plan_file put_file ensure_space check_addon_state
 quiet() {
     local label=$1
     shift
@@ -151,12 +142,7 @@ private_dir() {
 plan_file() {
     local dest=$1 input=$2 mode=$3
     [[ -f $input && ! -L $input ]] || die "The staged file is missing."
-    if [[ -e $dest || -L $dest ]]; then
-        plain "$dest"
-        if cmp -s -- "$input" "$dest" && [[ $(stat -c '%u:%g:%a' -- "$dest") == "0:0:$mode" ]]; then
-            return 0
-        fi
-    fi
+    # A reinstall replaces the managed files even for the same release.
     changes[$dest]=$input
     modes[$dest]=$mode
 }
@@ -173,22 +159,6 @@ put_file() {
     mv -fT -- "$tmp_file" "$dest" || return 1
     tmp_file=
 }
-
-ensure_space() {
-    local path=$1 size=$2 free
-    free=$(df -Pk -- "$path" | awk 'END {print $4}')
-    [[ $free =~ ^[0-9]+$ && $free -gt $size ]] || die "Insufficient free space on the filesystem containing $path."
-}
-
-check_addon_state() {
-    local dir
-    for dir in "$tg_vault" "$clash_vault" /var/backups/3x-ui-pro-watchdog; do
-        if [[ -e $dir/current || -L $dir/current ]]; then
-            die "Replacing the database would invalidate an active add-on snapshot. Review $dir/current first."
-        fi
-    done
-}
-# END shared
 
 # Release selection, verification and extraction
 resolve_install_release() {
@@ -212,7 +182,6 @@ resolve_install_release() {
     fi
 }
 
-# BEGIN shared release_arch resolve_release fetch_release_archive extract_release_archive verify_release_files stage_release plan_release
 release_arch() {
     local machine
     machine=$(uname -m) || die 'Could not determine the CPU architecture.'
@@ -257,8 +226,6 @@ fetch_release_archive() {
 
     # Hash a private copy so a local archive cannot change after verification.
     if [[ -n $local_archive ]]; then
-        [[ $local_archive == /* && -f $local_archive && ! -L $local_archive ]] ||
-            die 'Provide an absolute path to a regular archive file.'
         [[ $(stat -c '%s' -- "$local_archive") -le $max_bytes ]] ||
             die 'The 3x-ui archive exceeds the size limit.'
         cp -- "$local_archive" "$archive" || die 'Could not copy the local 3x-ui archive.'
@@ -334,37 +301,22 @@ verify_release_files() {
         die 'The 3x-ui executable does not match the selected release tag.'
 }
 
-stage_release() {
-    local -x LC_ALL=C TAR_OPTIONS=
-    local work archive
-
-    [[ $stage == /* && $stage != / && -d $stage && ! -L $stage &&
-       $(stat -c '%u:%a' -- "$stage") == 0:700 ]] ||
-        die 'The staging directory must be owned by root with permissions 0700.'
-    [[ ! -e $stage/x-ui && ! -L $stage/x-ui ]] || die 'The 3x-ui release directory already exists.'
-    work=$(mktemp -d -- "$stage/.release.XXXXXXXX") || die 'Could not create the release directory.'
-    archive="$work/release.tar.gz"
-
-    fetch_release_archive "$archive"
-    extract_release_archive "$archive" "$work"
-    verify_release_files "$work/x-ui"
-
-    mv -T -- "$work/x-ui" "$stage/x-ui" || die 'Could not prepare the 3x-ui release directory.'
-    rm -f -- "$archive" "$work/list"
-    rmdir -- "$work"
-    log "Verified and extracted the 3x-ui v$TARGET_VERSION archive ($arch)."
-}
-
 plan_release() {
-    local file target dropin
-    stage_release
+    local -x TAR_OPTIONS=
+    local file target dropin archive="$stage/release.tar.gz"
+    fetch_release_archive "$archive"
+    extract_release_archive "$archive" "$stage"
+    verify_release_files "$stage/x-ui"
+    rm -f -- "$archive" "$stage/list"
+    log "Verified and extracted the 3x-ui v$TARGET_VERSION archive ($arch)."
+
     for file in x-ui x-ui.sh "bin/xray-linux-$arch" "bin/mtg-linux-$arch"; do
         plan_file "$app/$file" "$stage/x-ui/$file" 755
     done
-    # Keep geodata managed by the operator. Supply only missing default files.
+    # Keep operator-managed geodata when retaining the existing database.
     for file in "$stage"/x-ui/bin/*.dat; do
         target="$app/bin/${file##*/}"
-        if [[ ! -e $target ]]; then
+        if (( !keep_db )) || [[ ! -e $target ]]; then
             plan_file "$target" "$file" 644
         fi
     done
@@ -374,24 +326,22 @@ plan_release() {
     # The packaged unit grants the default writable directories.
     # Preserve /etc/default/x-ui and every local administrator override.
     dropin="$units/x-ui.service.d/10-xui-sandbox.conf"
-    if [[ ! -e $dropin ]]; then
+    if (( !keep_db )) || [[ ! -e $dropin ]]; then
         printf '%s\n' '[Service]' 'SystemCallFilter=@system-service' 'SystemCallErrorNumber=EPERM' >"$stage/sandbox"
         plan_file "$dropin" "$stage/sandbox" 644
     fi
 }
-# END shared
 
 # Panel settings and transport validation
-# BEGIN shared _upgrade_db_read _upgrade_db_check _upgrade_db_domain _upgrade_db_port _upgrade_db_inventory _upgrade_db_project inspect_database check_public_hosts check_xray_template
-_upgrade_db_read() {
+read_db() {
     sqlite3 -batch -bail -init /dev/null -readonly -noheader \
         -cmd 'PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN;' "$1" 2>/dev/null
 }
 
-_upgrade_db_check() {
+check_database() {
     local result
     [[ -f $1 && ! -L $1 ]] || die 'Expected a regular 3x-ui database file.'
-    result=$(_upgrade_db_read "$1" <<'SQL'
+    result=$(read_db "$1" <<'SQL'
 PRAGMA quick_check(1);
 SELECT 'ambiguous' FROM settings
 WHERE key IN ('webBasePath','webPort','webDomain','webListen','webCertFile','webKeyFile',
@@ -405,19 +355,19 @@ SQL
     [[ $result == ok ]] || die 'SQLite integrity check failed or critical 3x-ui settings have duplicate entries.'
 }
 
-_upgrade_db_domain() {
+valid_domain() {
     local label='[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
     [[ ${#1} -le 253 && $1 =~ ^$label(\.$label)+$ && ! ${1##*.} =~ ^[0-9]+$ ]]
 }
 
-_upgrade_db_port() {
+valid_port() {
     [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$1 <= 65535 ))
 }
 
-_upgrade_db_inventory() {
+read_inventory() {
     # Never split raw database text on shell delimiters. jq validates each
     # projected field first. Secrets in stream_settings stay inside this pipe.
-    _upgrade_db_read "$1" <<'SQL' | _upgrade_db_project
+    read_db "$1" <<'SQL' | project_inventory
 SELECT json_object('key',key,'value',value) FROM settings
 WHERE key IN ('webBasePath','webPort','webDomain','webListen','webCertFile','webKeyFile',
               'subPath','subJsonPath','subPort','subURI','subDomain','subListen',
@@ -428,7 +378,7 @@ FROM inbounds ORDER BY id;
 SQL
 }
 
-_upgrade_db_project() {
+project_inventory() {
     jq -ser '
         def clean:
             if type == "number" then tostring
@@ -471,45 +421,29 @@ _upgrade_db_project() {
 }
 
 inspect_database() {
-    local LC_ALL=C inventory kind key_or_port value_or_status listen route id
-    local inbound_port enabled port value
+    local kind key value port enabled listen route id
     local -a grpc_names=()
     local -A cfg=() used=([80]=1 [443]=1 [7443]=1 [8443]=1 [9443]=1)
 
-    # These settings are shared by the nginx renderer and the health checks.
-    declare -g domain reality_domain panel_port sub_port panel_path sub_path json_path
-    declare -g web_cert web_key sub_cert sub_key web_listen sub_listen extra_count
-    declare -ga routes=() xhttp=() managed_tcp_ports=() enabled_tcp_ports=()
-    declare -ga managed_ids=()
-    declare -g reality_id=''
-    extra_count=0
-    enabled_xhttp=0
-    reality_domain=''
-    _upgrade_db_check "$1"
-    inventory=$(_upgrade_db_inventory "$1") || die 'Could not reliably identify the 3x-ui settings and Xray routes.'
+    routes=() xhttp=() managed_tcp_ports=() managed_ids=()
+    extra_count=0 bind_change=0 reality_domain='' reality_id=''
+    check_database "$1"
+    db_inventory=$(read_inventory "$1") || die 'Could not reliably identify the 3x-ui settings and Xray routes.'
 
-    # The inventory contains settings, unrelated inbounds and managed transports.
-    while IFS='|' read -r kind key_or_port value_or_status listen route id; do
-        case "$kind" in
-            setting)
-                [[ -z ${cfg[$key_or_port]+present} ]] || die "Duplicate 3x-ui setting: $key_or_port"
-                cfg[$key_or_port]=$value_or_status
-                continue
-                ;;
-            extra)
-                extra_count=$((extra_count + 1))
-                continue
-                ;;
-        esac
+    while IFS='|' read -r kind key value listen route id; do
+        if [[ $kind == setting ]]; then
+            [[ ! ${cfg[$key]+set} ]] || die "Duplicate 3x-ui setting: $key"
+            cfg[$key]=$value
+            continue
+        fi
 
-        inbound_port=$key_or_port
-        enabled=$value_or_status
+        port=$key enabled=$value
         case "$kind" in
+            extra) (( ++extra_count )); continue ;;
             reality)
-                [[ -z $reality_domain ]] && _upgrade_db_domain "$route" \
+                [[ -z $reality_domain ]] && valid_domain "$route" \
                     || die 'Expected a single REALITY domain on the standard inbound.'
                 reality_domain=${route,,}
-                reality_enabled=$enabled
                 reality_id=$id
                 ;;
             xhttp)
@@ -517,40 +451,37 @@ inspect_database() {
                    $listen =~ ^/dev/shm/uds2023\.sock(,[0-7]{3,4})?$ ]] \
                     || die 'Unsupported XHTTP path or socket.'
                 [[ $enabled =~ ^[01]$ ]] || die 'Unknown XHTTP status.'
-                enabled_xhttp=$enabled
                 xhttp+=("$route /dev/shm/uds2023.sock")
                 continue
                 ;;
             ws|grpc)
-                _upgrade_db_port "$inbound_port" && (( inbound_port >= 10000 && inbound_port <= 59151 )) ||
+                valid_port "$port" && (( port >= 10000 && port <= 59151 )) ||
                     die 'The WS/gRPC port is outside the range generated by x-ui-install.sh.'
-                [[ -z ${used[$inbound_port]+present} ]] || die 'Conflicting WS/gRPC port.'
-                if [[ $kind == grpc && $route =~ ^g$inbound_port-[a-zA-Z0-9_-]{1,255}$ ]]; then
+                [[ -z ${used[$port]+present} ]] || die 'Conflicting WS/gRPC port.'
+                if [[ $kind == grpc && $route =~ ^g$port-[a-zA-Z0-9_-]{1,255}$ ]]; then
                     grpc_names+=("$route")
-                elif [[ ! $route =~ ^/$inbound_port/[a-zA-Z0-9_-]{1,255}$ ]]; then
+                elif [[ ! $route =~ ^/$port/[a-zA-Z0-9_-]{1,255}$ ]]; then
                     die 'Nonstandard WebSocket path or gRPC service name.'
                 fi
-                used[$inbound_port]=1
-                if [[ $enabled == 1 ]]; then routes+=("$kind $inbound_port $route"); fi
+                used[$port]=1
+                if [[ $enabled == 1 ]]; then routes+=("$kind $port $route"); fi
                 ;;
             *) die 'Invalid 3x-ui inventory format.' ;;
         esac
 
-        # Only enabled TCP listeners must be reachable after activation.
         [[ $id =~ ^[1-9][0-9]{0,14}$ && $enabled =~ ^[01]$ &&
            ( -z $listen || $listen == 127.0.0.1 || $listen == 0.0.0.0 || $listen == :: ) ]] \
             || die 'Unsupported address or status for an Xray inbound.'
         managed_ids+=("$id")
-        managed_tcp_ports+=("$inbound_port")
+        managed_tcp_ports+=("$port")
         if [[ $listen != 127.0.0.1 ]]; then bind_change=1; fi
-        if [[ $enabled == 1 ]]; then enabled_tcp_ports+=("$inbound_port"); fi
-    done <<< "$inventory"
+    done <<< "$db_inventory"
 
     # Validate panel and subscription ports against the reserved and inbound ports.
     panel_port=${cfg[webPort]-}
     sub_port=${cfg[subPort]-}
     for port in "$panel_port" "$sub_port"; do
-        _upgrade_db_port "$port" && [[ -z ${used[$port]+present} ]] || die 'Invalid or conflicting 3x-ui port.'
+        valid_port "$port" && [[ -z ${used[$port]+present} ]] || die 'Invalid or conflicting 3x-ui port.'
         used[$port]=1
     done
     [[ ${cfg[subEnable]-true} == true ]] || die '3x-ui subscriptions are disabled.'
@@ -579,14 +510,12 @@ inspect_database() {
     [[ ${cfg[subURI]-} =~ ^https://([A-Za-z0-9.-]+)(:443)?/$sub_path/?$ ]] \
         || die 'Expected an HTTPS subURI matching subPath.'
     domain=${BASH_REMATCH[1],,}
-    _upgrade_db_domain "$domain" && [[ -n $reality_domain && $domain != "$reality_domain" ]] \
+    valid_domain "$domain" && [[ -n $reality_domain && $domain != "$reality_domain" ]] \
         || die 'Invalid panel or REALITY domain.'
     for value in "${cfg[webDomain]-}" "${cfg[subDomain]-}"; do
         [[ -z $value || ${value,,} == "$domain" ]] || die 'The panel or subscription domain does not match subURI.'
     done
-    web_listen=${cfg[webListen]-}
-    sub_listen=${cfg[subListen]-}
-    for listen in "$web_listen" "$sub_listen"; do
+    for listen in "${cfg[webListen]-}" "${cfg[subListen]-}"; do
         case $listen in
             ''|127.0.0.1|0.0.0.0|::) ;;
             *) die 'The panel or subscription listen address is incompatible with local nginx.' ;;
@@ -595,10 +524,8 @@ inspect_database() {
     done
 
     web_cert=${cfg[webCertFile]-}
-    web_key=${cfg[webKeyFile]-}
     sub_cert=${cfg[subCertFile]-}
-    sub_key=${cfg[subKeyFile]-}
-    for value in "$web_cert" "$web_key" "$sub_cert" "$sub_key"; do
+    for value in "$web_cert" "${cfg[webKeyFile]-}" "$sub_cert" "${cfg[subKeyFile]-}"; do
         [[ -z $value ]] || [[ $value =~ ^(/[A-Za-z0-9_.-]+)+$ && ! $value =~ /[.]{1,2}(/|$) ]] \
             || die 'Invalid certificate or key path.'
     done
@@ -608,7 +535,7 @@ check_public_hosts() {
     local source_db=$1 ids
     ids=$(IFS=,; printf '%s' "${managed_ids[*]}")
     [[ $ids =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] || die 'Missing managed TCP inbound IDs.'
-    if ! _upgrade_db_read "$source_db" <<SQL | jq -se --arg domain "$domain" --arg reality "$reality_domain" \
+    if ! read_db "$source_db" <<SQL | jq -se --arg domain "$domain" --arg reality "$reality_domain" \
         --argjson ids "[$ids]" --argjson rid "$reality_id" '
         def names: if . == null or . == "" then [] elif type == "array" then . else (fromjson // []) end;
         if length == 1 then .[0] else error("missing Hosts") end | . as $rows |
@@ -630,43 +557,8 @@ SQL
     fi
 }
 
-check_xray_template() {
-    local result
-    result=$(_upgrade_db_read "$db" <<'SQL' | jq -er '
-        def needs_tls:
-            (.protocol == "vless" or .protocol == "trojan") and
-            ((.streamSettings.security // "none") | . == "none" or . == "") and
-            (.protocol == "trojan" or ((.settings.encryption //
-                .settings.vnext[0].users[0].encryption // "none") | . == "none" or . == ""));
-        def unsafe_ip:
-            (.settings.address // .settings.servers[0].address // .settings.vnext[0].address // "") |
-            test("^[0-9]+([.][0-9]+){3}$") and
-            (test("^(10|127|169[.]254|172[.](1[6-9]|2[0-9]|3[01])|192[.]168)[.]") | not);
-        .geodata as $g | ($g.assets // []) as $files | ($g.cron // "") as $cron |
-        if type != "object" then "template"
-        elif any(.outbounds[]?; needs_tls and unsafe_ip) then "outbound"
-        elif ($files | length) > 100 or
-             any($files[]; ((.file // "") | endswith(".dat") | not) or
-                           ((.url // "") | startswith("https://") | not)) or
-             ($cron | test("^@every +([0-9]|[1-5][0-9])s$"))
-             then "geodata"
-        elif $cron != "" then "scheduled"
-        else "ok" end' 2>/dev/null
-SELECT coalesce((SELECT value FROM settings WHERE key='xrayTemplateConfig'), '{}');
-SQL
-    ) || die 'Could not read the Xray template as JSON.'
-    case $result in
-        ok) ;;
-        scheduled) log 'The template includes a geodata schedule. Check the cron expression and allow at least one minute between runs.' ;;
-        outbound) die 'An unencrypted VLESS or Trojan outbound uses an unsupported IPv4 address. Review the outbound settings.' ;;
-        geodata) die 'Check the Xray geodata settings. Use HTTPS URLs, .dat files and a valid update interval.' ;;
-        *) die 'Unrecognized Xray template format.' ;;
-    esac
-}
-# END shared
 
 # Native subscriptions and nginx templates
-# BEGIN shared native_clash_rules native_clash_settings native_clash_valid check_native_clash_settings _nginx_native_clash_maps _nginx_maps _nginx_limit_zones _nginx_stream _nginx_http80 _nginx_headers _nginx_tls _nginx_panel _nginx_reality _nginx_subscriptions _nginx_transports _nginx_shared _nginx_render_files test_nginx_candidate
 native_clash_rules() {
     local digest
     digest=$(sha256sum <"$1") || return 1
@@ -707,7 +599,7 @@ native_clash_valid() {
 
 check_native_clash_settings() {
     # Allow edits to the routing profile in the panel. Reject missing or duplicate managed keys.
-    if ! _upgrade_db_read "$1" <<'SQL' | native_clash_valid
+    if ! read_db "$1" <<'SQL' | native_clash_valid
 SELECT CASE WHEN count(*)=7 AND count(DISTINCT key)=7 THEN json_group_object(key,value) ELSE '{}' END
 FROM settings WHERE key IN ('subClashEnable','subClashPath','subClashURI','subClashRules',
                             'subClashEnableRouting','subClashAutoDetect','subClashUserAgentRegex');
@@ -891,7 +783,7 @@ server {
     server_name $name;
     server_tokens off;
     absolute_redirect off;
-    root /var/www/html/;
+    root $cover_root/;
     index index.html index.htm;
     access_log /var/log/nginx/access.log xui_safe;
     error_log /var/log/nginx/error.log crit;
@@ -917,6 +809,9 @@ EOF
 
 _nginx_panel() {
     _nginx_tls "$domain" 7443
+    if [[ -n $legacy_diag ]]; then
+        printf '    location = %s { return 302 /%s/diag/; }\n' "$legacy_diag" "$panel_path"
+    fi
     cat <<EOF
     real_ip_header proxy_protocol;
     set_real_ip_from 127.0.0.1;
@@ -946,7 +841,6 @@ $proxy_headers
     }
 
     # All content lives under the panel session cookie's path.
-    location = $legacy_diag { return 302 /$panel_path/diag/; }
     location = /$panel_path/diag { return 302 /$panel_path/diag/; }
     location = /__diag_auth {
         internal;
@@ -1021,8 +915,8 @@ $diag_proxy
         return 200 "";
     }
 EOF
-    if [[ -n $agh_path ]]; then printf '    %s\n' "$agh_include"; fi
-    printf '    %s\n}\n' "$shared_include"
+    if [[ -n $agh_path ]]; then printf '    include /etc/nginx/snippets/adguard.conf;\n'; fi
+    printf '    include /etc/nginx/snippets/includes.conf;\n}\n'
 }
 
 _nginx_reality() {
@@ -1038,7 +932,7 @@ EOF
 }
 
 _nginx_subscriptions() {
-    local sub_proxy
+    local location sub_proxy
     sub_proxy=$(cat <<EOF
         limit_req zone=xui_sub burst=40 nodelay;
         limit_req zone=xui_sub_all burst=100 nodelay;
@@ -1053,14 +947,9 @@ $proxy_headers
         proxy_pass https://127.0.0.1:$sub_port;
 EOF
 )
-    cat <<EOF
-    location = /$sub_path {
-$sub_proxy
-    }
-    location /$sub_path/ {
-$sub_proxy
-    }
-EOF
+    for location in "= /$sub_path" "/$sub_path/"; do
+        printf '    location %s {\n%s\n    }\n' "$location" "$sub_proxy"
+    done
     if (( native_clash )); then
         cat <<EOF
     # 3x-ui-pro native Clash subscriptions
@@ -1083,20 +972,9 @@ $sub_proxy
     }
 EOF
     fi
-    cat <<EOF
-    location = /assets {
-$sub_proxy
-    }
-    location ^~ /assets/ {
-$sub_proxy
-    }
-    location = /$json_path {
-$sub_proxy
-    }
-    location ^~ /$json_path/ {
-$sub_proxy
-    }
-EOF
+    for location in '= /assets' '^~ /assets/' "= /$json_path" "^~ /$json_path/"; do
+        printf '    location %s {\n%s\n    }\n' "$location" "$sub_proxy"
+    done
     if (( native_clash )); then return 0; fi
     cat <<EOF
     location = /__clash_api {
@@ -1187,14 +1065,21 @@ EOF
 _nginx_shared() {
     _nginx_subscriptions
     _nginx_transports
-    cat <<'EOF'
-    location / { try_files $uri $uri/ =404; }
-EOF
+    printf '%s\n' '    location / { try_files $uri $uri/ =404; }'
 }
 
-_nginx_render_files() {
+render_nginx() {
+    local version agh_path='' h2_on='' h2_listen=' http2'
     local section path proxy_headers grpc_headers diag_proxy
-    [[ $legacy_diag =~ ^/net-[A-Za-z0-9]+/$ ]] || die 'Unrecognized legacy diagnostics path.'
+    version=$(nginx -v 2>&1)
+    if [[ $version =~ nginx/([0-9]+\.[0-9]+\.[0-9]+) ]] && dpkg --compare-versions "${BASH_REMATCH[1]}" ge 1.25.1; then
+        h2_on='http2 on;'
+        h2_listen=''
+    fi
+    if (( reinstall )) && [[ -f $ngx/snippets/adguard.conf ]] &&
+        grep -Fq 'include /etc/nginx/snippets/adguard.conf;' "$ngx/sites-available/$old_domain" 2>/dev/null; then
+        agh_path=installed
+    fi
     [[ -n $json_path ]] || die 'Could not identify the JSON subscription path.'
     for path in "$panel_path" "$sub_path" "$json_path" "${xhttp[@]}"; do
         path=${path%% *}
@@ -1215,9 +1100,12 @@ _nginx_render_files() {
 $proxy_headers
 EOF
 )
-    for section in "${sections[@]}"; do
+    for section in panel reality shared stream http80 maps; do
         "_nginx_$section" >"${dst[$section]}"
     done
+    if (( keep_db )) && [[ -f $backup_root/3x-ui-pro-tgproxy/current && -f ${src[stream]} ]]; then
+        cp -- "${src[stream]}" "${dst[stream]}"
+    fi
 }
 
 test_nginx_candidate() {
@@ -1245,57 +1133,8 @@ test_nginx_candidate() {
     fi
     log "The proposed configuration passed nginx -t."
 }
-# END shared
 
-# Diagnostics and certificate renewal
-# BEGIN shared render_diagnostics read_cron prepare_deploy_hook append_renewal_jobs check_cron_unchanged
-render_diagnostics() {
-    local html=$1 backend=$2 checksum
-    plain "$html"
-    plain "$backend"
-    # Preserve the installed domain, original IP, logo and all download links.
-    # The independent diag cookie is retired. All assets live below the panel cookie Path.
-    sed -E "s|/net-[A-Za-z0-9]+/|/$panel_path/diag/|g" "$html" >"$stage/page"
-    grep -Fq "/$panel_path/diag/api/mtr" "$stage/page" &&
-        grep -Fq "/$panel_path/diag/testfiles/" "$stage/page" ||
-        die "Could not identify the relative links on the diagnostics page."
-    if grep -Fq "count=1&detect_only=1" "$stage/page"; then
-        sed -i "/^[(]async function detectIP() {/,/^})();$/c\\
-(async function detectIP() {\\
-  try {\\
-    const r = await fetch('/$panel_path/diag/api/st/getip');\\
-    if (r.ok) document.getElementById('client-ip').textContent = await r.text();\\
-  } catch {}\\
-})();" "$stage/page"
-        if grep -Fq 'detect_only=1' "$stage/page" || ! grep -Fq 'async function runMtr()' "$stage/page"; then
-            die "Could not safely update the diagnostics page."
-        fi
-    fi
-
-    # Text edits to the installed MTR service only for the exact upstream asset.
-    # Never fetch or execute a helper from a moving Git branch.
-    checksum=$(sha256sum <"$backend")
-    if [[ ${checksum%% *} == eaa4efa88a9447b80369ce50a86d8e105ebc06335a9706cb6251fe0ea06f7a0f ]]; then
-        sed -E \
-            -e 's/ or parsed\.path\.endswith\("[^"]+"\)//g' \
-            -e 's/\[0-9\]\{1,2\}/[0-9]{1,3}/g' \
-            -e 's/1-2 digit/1-3 digit/g' \
-            -e 's/if addr.is_reserved:/if addr.is_reserved or not addr.is_global:/' \
-            -e '/log\.info\("MTR request from/d' -e '/log\.info\("Running mtr:/d' \
-            -e 's/except \(ValueError, json.JSONDecodeError\)/except (ValueError, json.JSONDecodeError, AttributeError)/' \
-            -e 's/if content_length > 200:/if not 0 <= content_length <= 200:/' \
-            -e 's/mtr exited \{result.returncode\}: \{error\[:500\]\}/mtr exited {result.returncode}/' \
-            "$backend" >"$stage/helper"
-        if (( native_clash )); then
-            # The verified upstream helper bundles a legacy YAML handler.
-            # On native installations keep the worker limited to diagnostics.
-            sed -i '/Clash subscription generator/,/^            return$/d' "$stage/helper"
-        fi
-    elif ! grep -Fq '[0-9]{1,3}' "$backend"; then
-        log 'The local MTR backend differs from the expected version. Its code remains unchanged.'
-    fi
-}
-
+# Certificate renewal
 read_cron() {
     local output=$1
     if ! crontab -l >"$output" 2>"$stage/cron.err"; then
@@ -1305,7 +1144,6 @@ read_cron() {
 }
 
 prepare_deploy_hook() {
-    local hup='/usr/bin/systemctl kill --kill-who=main --signal=HUP x-ui.service'
     # Certbot runs deploy hooks after successful issuance, once per certificate.
     # This applies to both the webroot checks and the system Certbot timer.
     cat >"$stage/deploy" <<EOF
@@ -1317,238 +1155,36 @@ case \${RENEWED_LINEAGE:-} in
 esac
 /usr/sbin/nginx -t
 /usr/bin/systemctl reload nginx
-EOF
-    # Recognize the previous updater hook without overwriting local edits.
-    { cat "$stage/deploy"; printf '%s\n' "$hup"; } >"$stage/deploy.previous"
-    cat >>"$stage/deploy" <<EOF
 # Follow the panel and subscription certificate symlinks after renewal.
 # On 3x-ui v3.12.0 HUP refreshes these two HTTPS servers without restarting Xray.
 if [[ "\$RENEWED_LINEAGE/fullchain.pem" -ef "$web_cert" ||
       "\$RENEWED_LINEAGE/fullchain.pem" -ef "$sub_cert" ]]; then
-    $hup
+    /usr/bin/systemctl kill --kill-who=main --signal=HUP x-ui.service
 fi
 EOF
-    if [[ -e $deploy_hook ]]; then
-        plain "$deploy_hook"
-        if ! cmp -s "$deploy_hook" "$stage/deploy" && ! cmp -s "$deploy_hook" "$stage/deploy.previous"; then
-            die 'A different 3x-ui deploy hook already exists.'
-        fi
-    fi
     plan_file "$deploy_hook" "$stage/deploy" 750
 }
 
-append_renewal_jobs() {
-    local d check
-    for d in "$domain" "$reality_domain"; do
-        check="23 3,15 * * * /usr/bin/flock -w 600 /run/3x-ui-pro-update.lock /usr/bin/certbot renew --quiet --cert-name $d --webroot -w /var/www/html"
-        if ! grep -Fxq "$check" "$stage/cron.after"; then
-            printf '%s\n' "$check" >>"$stage/cron.after"
-        fi
+renewal_jobs() {
+    local d
+    for d in "$@"; do
+        printf '%s\n' "23 3,15 * * * /usr/bin/flock -w 600 /run/3x-ui-pro-update.lock /usr/bin/certbot renew --quiet --cert-name $d --webroot -w /var/www/html"
     done
 }
 
-check_cron_unchanged() {
-    if (( cron_change )); then
-        read_cron "$stage/cron.current"
-        cmp -s "$stage/cron.before" "$stage/cron.current" ||
-            die 'The crontab changed during preparation.'
-    fi
-}
-# END shared
-
-# Firewall and service checks
-# BEGIN shared check_firewall loopback_only reject_ready rejected_tls check_stream local_status mtr_ready backends_ready frontend_ready check_clash wait_ready
-check_firewall() {
-    local result
-    local -a internal=(7443 9443 "$panel_port" "$sub_port" "$mtr_backend_port" "${managed_tcp_ports[@]}")
-    command -v ufw >/dev/null || die "UFW was not found. Check how the internal ports are protected."
-    LC_ALL=C ufw status verbose >"$stage/ufw" || die 'Could not read the UFW policy.'
-    grep -qx 'Status: active' "$stage/ufw" &&
-        grep -Eq '^Default: (deny|reject) \(incoming\)' "$stage/ufw" ||
-        die "UFW must be active and deny incoming connections by default."
-    if { [[ -r /proc/sys/net/ipv6/conf/all/disable_ipv6 ]] && grep -qx 0 /proc/sys/net/ipv6/conf/all/disable_ipv6; } ||
-       { [[ -r /proc/net/if_inet6 ]] && grep -q . /proc/net/if_inet6; }; then
-        grep -Eq '^IPV6=yes[[:space:]]*$' /etc/default/ufw || die 'Check IPv6 filtering in UFW.'
-    fi
-
-    # Inspect the destination column only. A source port or a comment can also
-    # contain numbers. LIMIT still permits traffic. Never echo the original rules.
-    result=$(awk -v ports="${internal[*]}" '
-        BEGIN { split(ports, protected_ports, " ") }
-        function address(s) {
-            return s == "Anywhere" || s ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/ ||
-                   (s ~ /:.*:/ && s ~ /^[0-9a-fA-F:.]+(\/[0-9]+)?$/)
-        }
-        function check_ports(spec, proto,    n,i,j,part,bounds,low,high) {
-            n = split(spec, part, ",")
-            for (i = 1; i <= n; i++) {
-                if (part[i] !~ /^[0-9]+([:-][0-9]+)?$/) { unknown = 1; continue }
-                split(part[i], bounds, /[:-]/)
-                low = bounds[1] + 0
-                high = (2 in bounds) ? bounds[2] + 0 : low
-                if (low > high || high > 65535) { unknown = 1; continue }
-                if (proto != "tcp" && low <= 443 && high >= 443) udp443 = 1
-                if (proto == "udp") continue
-                for (j in protected_ports)
-                    if (low <= protected_ports[j] && protected_ports[j] <= high) conflict = 1
-            }
-        }
-        {
-            sub(/#.*/, "")
-            $1 = $1
-            if (!match($0, / (ALLOW|LIMIT) IN /)) {
-                if ($0 ~ / (ALLOW|LIMIT) / && $0 !~ / (ALLOW|LIMIT) (OUT|FWD) /) unknown = 1
-                next
-            }
-            dest = substr($0, 1, RSTART - 1)
-            gsub(/ \(v6\)/, "", dest)
-            if (dest ~ / on lo$/) next
-            sub(/ on [^ ]+$/, "", dest)
-            sub(/ \([^()]*\)$/, "", dest)
-            proto = ""
-            if (dest ~ /\/(tcp|udp)$/) {
-                proto = substr(dest, length(dest) - 2)
-                sub(/\/(tcp|udp)$/, "", dest)
-            }
-            split(dest, fields, " ")
-            if (address(fields[1])) sub(/^[^ ]+ ?/, "", dest)
-            if (dest == "tcp" || dest == "udp") { proto = dest; dest = "" }
-            # An address with no port applies to every port of the protocol.
-            check_ports(dest == "" ? "1:65535" : dest, proto)
-        }
-        END {
-            if (udp443) print "udp443"
-            if (unknown) print "unknown"
-            if (conflict) print "conflict"
-        }
-    ' "$stage/ufw") || die 'Could not parse UFW status.'
-    if [[ $result == *udp443* ]]; then
-        log 'WARNING: A UFW rule permits UDP 443. Review whether any service needs it.'
-    fi
-    if [[ $result == *unknown* ]]; then
-        log 'WARNING: Some UFW profiles or permissions could not be resolved. Review their ports and scope manually.'
-    fi
-    [[ $result != *conflict* ]] ||
-        die 'A UFW ALLOW or LIMIT rule covers an internal TCP port. Review its scope.'
-    log 'Checked common UFW rules only. This does not verify effective network access.'
+prepare_cron() {
+    read_cron "$stage/cron.before"
+    renewal_jobs "$domain" "$reality_domain" >"$stage/jobs"
+    if (( reinstall )); then renewal_jobs "$old_domain" "$old_reality_domain" >>"$stage/jobs"; fi
+    awk 'NR==FNR {job[$0]=1; next} !($0 in job)' "$stage/jobs" "$stage/cron.before" >"$stage/cron.after"
+    if [[ $uninstall != y ]]; then renewal_jobs "$domain" "$reality_domain" >>"$stage/cron.after"; fi
 }
 
-loopback_only() {
-    local sockets
-    sockets=$(ss -H -ltn "sport = :$1") || return 1
-    [[ -n $sockets ]] && awk -v expected="127.0.0.1:$1" '
-        $4 != expected { exit 1 }
-    ' <<<"$sockets"
+# Installation inputs
+valid_site_name() {
+    valid_domain "$1" && [[ $1 != 00-maps.conf && $1 != 80.conf ]]
 }
 
-reject_ready() {
-    local sockets
-    [[ -S $reject_socket && ! -L $reject_socket ]] || return 1
-    sockets=$(ss -H -xlpn) || return 1
-    awk -v name="$reject_socket" '/"nginx"/ {
-        for (i=1; i<=NF; i++) if ($i==name) ok=1
-    } END { exit !ok }' <<<"$sockets"
-}
-
-rejected_tls() {
-    local rc=0
-    timeout 5 openssl s_client -connect 127.0.0.1:443 "$@" </dev/null >"$stage/reject.log" 2>&1 || rc=$?
-    # OpenSSL may report ECONNRESET (104 on Linux) instead of an EOF.
-    [[ $rc == 1 || $rc == 104 ]] && grep -Fq 'CONNECTED(' "$stage/reject.log" &&
-        grep -Fq 'no peer certificate available' "$stage/reject.log"
-}
-
-check_stream() {
-    local name status
-    reject_ready || die 'The internal nginx rejection socket is not listening.'
-    name="unmatched-$(openssl rand -hex 12).invalid"
-    rejected_tls -servername "$name" && rejected_tls -noservername ||
-        die 'Could not confirm rejection of both unknown and absent TLS server names.'
-    if (( reality_enabled )); then
-        # A regular HTTPS request verifies the REALITY fallback route and its
-        # certificate. Only a configured client can verify authenticated traffic.
-        status=$(curl -q --silent --noproxy '*' --max-time 8 --http1.1 --tlsv1.3 \
-            --resolve "$reality_domain:443:127.0.0.1" -o /dev/null -w '%{http_code}' \
-            "https://$reality_domain/") && [[ $status == 200 || $status == 404 ]] ||
-            die 'The local REALITY TLS fallback route did not respond as expected.'
-    fi
-}
-
-local_status() {
-    local port=$1 uri=$2
-    curl -q --silent --noproxy '*' --max-time 4 --connect-timeout 2 \
-        --resolve "$domain:$port:127.0.0.1" -H "Host: $domain" \
-        -D "$stage/probe.headers" -o /dev/null -w '%{http_code}' --config - \
-        <<<"url = \"https://$domain:$port/$uri\""
-}
-
-mtr_ready() {
-    curl -q --silent --fail --noproxy '*' --max-time 2 \
-        "http://127.0.0.1:$mtr_backend_port/health" | jq -e '.ok == true' >/dev/null 2>&1
-}
-
-backends_ready() {
-    local port
-    systemctl is-active --quiet x-ui || return 1
-    for port in "$panel_port" "$sub_port" "$mtr_backend_port" "${active_ports[@]}"; do
-        loopback_only "$port" || return 1
-    done
-    if (( enabled_xhttp )); then [[ -S /dev/shm/uds2023.sock ]] || return 1; fi
-    [[ $(local_status "$panel_port" "$panel_path/") =~ ^(200|30[1278])$ ]] || return 1
-    backend_status=$(local_status "$sub_port" "$sub_path/") || return 1
-    [[ $backend_status =~ ^[234][0-9][0-9]$ ]] || return 1
-    mtr_ready
-}
-
-frontend_ready() {
-    systemctl is-active --quiet nginx || return 1
-    loopback_only 7443 && loopback_only 9443 && reject_ready || return 1
-    [[ $(local_status 443 "$panel_path/") =~ ^(200|30[1278])$ ]] || return 1
-    [[ $(local_status 443 "$sub_path/") == "$backend_status" ]] || return 1
-    # This header is set only by the subscription locations, even on a 404
-    # without a client ID. A generic 404 from the cover site must not pass.
-    grep -Eiq '^cache-control: private, no-store[[:space:]]*$' "$stage/probe.headers" || return 1
-    [[ $(local_status 443 "$panel_path/diag/api/st/getip") =~ ^40[13]$ ]] || return 1
-    [[ $(local_status 443 "$panel_path/diag/") == 302 ]]
-}
-
-check_clash() {
-    local token path status
-    token=$(openssl rand -hex 12)
-    if (( native_clash )); then
-        check_native_clash_settings "$db"
-        # A fresh database has no clients. A registered subscription handler
-        # returns 404 with its no-cache headers for an unknown ID. Require the
-        # native nginx location too.
-        for path in "mihomo/$token" "$sub_path/$token" "$sub_path/$token?provider=1"; do
-            status=$(curl -q --silent --noproxy '*' --max-time 5 --resolve "$domain:443:127.0.0.1" \
-                -A 'Clash' -D "$stage/probe.headers" -o /dev/null -w '%{http_code}' --config - \
-                <<<"url = \"https://$domain/$path\"") &&
-                [[ $status == 404 ]] &&
-                grep -Eiq '^(pragma: no-cache|expires: 0)[[:space:]]*$' "$stage/probe.headers" &&
-                grep -Eiq '^vary: User-Agent, Accept[[:space:]]*$' "$stage/probe.headers" ||
-                die 'Could not verify the native subscription routes through local nginx.'
-        done
-        return
-    fi
-    # Legacy installations serve the provider template even for a placeholder.
-    curl -q --silent --fail --noproxy '*' --max-time 5 --resolve "$domain:443:127.0.0.1" \
-        -A 'Clash' -o "$stage/clash.yaml" --config - \
-        <<<"url = \"https://$domain/$sub_path/$token\"" &&
-        grep -Fq "https://$domain/$sub_path/$token?provider=1" "$stage/clash.yaml" ||
-        die 'Could not retrieve the Clash template through local nginx.'
-}
-
-wait_ready() {
-    local check=$1 message=$2 until=$((SECONDS + 45))
-    while ! "$check"; do
-        (( SECONDS < until )) || die "$message"
-        sleep 1
-    done
-}
-# END shared
-
-# Fresh server preparation
 read_domains() {
     local name
     if [[ -z $domain ]]; then read -rp 'Panel domain: ' domain; fi
@@ -1556,78 +1192,28 @@ read_domains() {
     domain=${domain,,}
     reality_domain=${reality_domain,,}
     for name in "$domain" "$reality_domain"; do
-        _upgrade_db_domain "$name" && [[ $name != 00-maps.conf && $name != 80.conf ]] ||
+        valid_site_name "$name" ||
             die 'Enter a valid DNS name without a URL, port or path.'
     done
     [[ $domain != "$reality_domain" ]] || die 'The panel and REALITY domains must differ.'
 }
 
-check_dns() {
-    local result
-    # One optional lookup supplies both the country and a possible NAT address.
-    # No hostnames, generated paths or account data are sent to the service.
-    curl -q --silent --fail --noproxy '*' --proto '=https' --connect-timeout 2 --max-time 4 \
-        --max-filesize 4096 'https://ipwho.is/?fields=success,ip,country_code' \
-        >"$stage/location.json" || : >"$stage/location.json"
-
-    if ! result=$(timeout 30 python3 -I - "$domain" "$reality_domain" "$allow_dns_mismatch" 3<"$stage/location.json" <<'PY'
-import ipaddress
-import json
-import re
-import socket
-import subprocess
-import sys
-
-interfaces = json.loads(subprocess.check_output(["ip", "-j", "address", "show", "scope", "global"]))
-known = {ipaddress.ip_address(a["local"]) for iface in interfaces for a in iface.get("addr_info", [])}
-country = ""
-try:
-    with open(3, encoding="utf-8") as response:
-        info = json.load(response)
-    if isinstance(info, dict) and info.get("success") is True:
-        code = info.get("country_code")
-        if isinstance(code, str) and re.fullmatch("[a-zA-Z]{2}", code):
-            country = code.upper()
-        if isinstance(info.get("ip"), str):
-            known.add(ipaddress.ip_address(info["ip"]))
-except (ValueError, RecursionError):
-    pass
-
-panel, reality, allow_mismatch = sys.argv[1:]
-resolved = {}
-for name in (panel, reality):
-    try:
-        answers = socket.getaddrinfo(name, None, type=socket.SOCK_STREAM)
-    except socket.gaierror:
-        answers = []
-    addresses = [ipaddress.ip_address(a[4][0]) for a in answers]
-    if not addresses:
-        print(f"No A or AAAA record resolved for {name}. Check DNS and try again.", file=sys.stderr)
-        continue
-    unmatched = sorted({str(addr) for addr in addresses if addr not in known})
-    if unmatched:
-        print(f"Unrecognized A/AAAA addresses for {name}: {', '.join(unmatched)}.", file=sys.stderr)
-        if allow_mismatch != "1":
-            print("Check DNS. Use --allow-dns-mismatch only after verifying NAT for TCP 80 and 443.", file=sys.stderr)
-            continue
-    resolved[name] = next((addr for addr in addresses if addr in known), addresses[0])
-
-if len(resolved) != 2:
-    sys.exit(1)
-print(resolved[panel], country)
-PY
-    ); then
-        die 'Could not verify DNS for both domains. The installer has not changed UFW.'
-    fi
-    read -r panel_address country_code <<<"$result"
-    [[ $panel_address =~ ^[0-9A-Fa-f:.]+$ ]] || die 'Could not identify the panel IP address.'
+diagnostics_location() {
+    # Optional display values only. Neither domain is looked up or sent here.
+    local location
+    location=$(curl -q --silent --fail --noproxy '*' --proto '=https' --connect-timeout 2 --max-time 4 \
+        --max-filesize 4096 'https://ipwho.is/?fields=success,ip,country_code' |
+        jq -r 'select(.success == true) | [.ip, .country_code] | @tsv') || location=''
+    read -r panel_address country_code <<<"$location"
+    [[ $panel_address =~ ^[0-9A-Fa-f:.]+$ ]] || panel_address=$domain
+    [[ $country_code =~ ^[A-Z]{2}$ ]] || country_code=''
 }
 
 require_absent() {
     local file
     for file in "$@"; do
         [[ ! -e $file && ! -L $file ]] ||
-            die "Found an existing installation or conflicting file: $file. Review it before proceeding."
+            die "This operation cannot change active recovery or add-on state at $file."
     done
 }
 
@@ -1646,78 +1232,97 @@ nginx_paths() {
     dst[shared]="$stage/nginx/includes.conf"
 }
 
-check_fresh_host() {
-    local file
-    # shellcheck disable=SC1091
-    . /etc/os-release
-    case "$ID:$VERSION_ID" in
-        debian:12|debian:13|ubuntu:24.04|ubuntu:26.04) ;;
-        *) die 'Use Debian 12/13 or Ubuntu 24.04/26.04.' ;;
-    esac
-    arch=$(release_arch)
-    [[ -d /run/systemd/system ]] || die 'A running systemd host is required.'
-    systemctl --version | awk 'NR==1 { ok=($2 + 0 >= 239) } END { exit !ok }' ||
-        die 'The service sandbox requires systemd 239 or later.'
-    require_absent /etc/x-ui "$app" /usr/bin/x-ui /etc/default/x-ui "$units/x-ui.service" \
-        "$units/x-ui.service.d" "$units/mtr-backend.service" "$units/mtr-backend.service.d" \
-        "$helper" "$diag" /var/www/subpage /var/www/html/index.html "$deploy_hook" "$ngx/snippets/adguard.conf" \
-        "$reject_socket" /dev/shm/uds2023.sock "$credentials" "$tuning" "${src[@]}"
-    for file in x-ui mtr-backend; do
-        if systemctl cat "$file" >/dev/null 2>&1; then die "A $file unit already exists."; fi
-    done
-    for file in "$ngx" "$ngx"/{sites-available,sites-enabled,stream-enabled,snippets} \
-            /var/www /var/www/html "${helper%/*}"; do
-        [[ $(realpath -m -- "$file") == "$file" ]] || die "Unexpected symbolic link: $file"
-    done
-    shopt -s nullglob
-    for file in "$ngx"/sites-enabled/* "$ngx"/stream-enabled/* "$ngx"/conf.d/*.conf /var/www/html/*; do
-        case $file in
-            "$ngx/sites-enabled/default")
-                [[ -L $file && $(readlink -f "$file") == "$ngx/sites-available/default" ]] ||
-                    die 'Custom nginx default site detected.' ;;
-            /var/www/html/index.nginx-debian.html|/var/www/html/.well-known) ;;
-            *) die 'This installer requires a dedicated server without existing nginx sites or web content.' ;;
+# Identify the two domains without opening a possibly incomplete database.
+# The HTTP challenge files are installed before either service or the database.
+detect_installation() {
+    local maps="$ngx/sites-available/00-maps.conf" http="$ngx/sites-available/80.conf"
+    local pair='' panel reality
+    reinstall=0 old_domain='' old_reality_domain=''
+    if [[ -f $ngx/nginx.conf ]] && awk '
+        previous == "# 3x-ui-pro stream routing" &&
+        $0 == "stream { include /etc/nginx/stream-enabled/*.conf; }" { found=1 }
+        { previous=$0 }
+        END { exit !found }
+    ' "$ngx/nginx.conf"; then
+        if [[ -f $maps && ! -L $maps ]]; then
+            pair=$(awk '$0 == "map $ssl_server_name $xui_sni {" {
+                getline; panel=$1; getline; print panel, $1; exit
+            }' "$maps")
+        fi
+        if [[ -z $pair && -f $http && ! -L $http ]] && grep -Fq 'access.log xui_safe;' "$http"; then
+            pair=$(awk '$1=="server_name" && NF==3 {sub(/;$/, "", $3); print $2, $3; exit}' "$http")
+        fi
+    fi
+    # Fall back to the hook and MTR service after an nginx reset.
+    if [[ -z $pair && -f $deploy_hook && -f $units/mtr-backend.service ]] &&
+        grep -Fxq 'Description=3x-ui-pro MTR diagnostics backend' "$units/mtr-backend.service"; then
+        pair=$(sed -nE 's#^    /etc/letsencrypt/live/([^|]+)\|/etc/letsencrypt/live/([^ ]+) \) ;;$#\1 \2#p' "$deploy_hook")
+    fi
+    read -r panel reality <<<"$pair"
+    valid_site_name "$panel" && valid_site_name "$reality" && [[ $panel != "$reality" ]] || return 0
+    old_domain=$panel old_reality_domain=$reality
+    reinstall=1
+    log "Found a previous 3x-ui-pro installation for $old_domain and $old_reality_domain."
+}
+
+choose_database() {
+    local choice
+    keep_db=0 db_selected=0
+    [[ -e $db || -L $db ]] || return 0
+    plain "$db"
+    db_selected=1
+    log 'An existing 3x-ui database was found.'
+    log '  1) Keep the database, users, subscriptions, settings and domains.'
+    log '  2) Start from scratch with a new database and login. Old subscriptions and panel add-ons will stop working.'
+    log 'A private backup will be saved before either action.'
+    while true; do
+        printf 'Database [1/2]: ' >&2
+        IFS= read -r choice || die 'No database choice received. The existing installation is unchanged.'
+        case "$choice" in
+            1) keep_db=1; return ;;
+            2) return ;;
+            *) log 'Enter 1 to keep the database or 2 to start from scratch.' ;;
         esac
     done
-    shopt -u nullglob
-    if [[ -f $ngx/nginx.conf ]]; then
-        plain "$ngx/nginx.conf"
-        if grep -Eq '^[[:space:]]*stream[[:space:]]*[{]' "$ngx/nginx.conf"; then
-            die 'An nginx stream configuration already exists.'
-        fi
+}
+
+remember_services() {
+    local service
+    for service in "$@"; do
+        if systemctl is-active --quiet "$service"; then was_active[$service]=1; fi
+        if systemctl is-enabled --quiet "$service" 2>/dev/null; then was_enabled[$service]=1; fi
+    done
+}
+
+prepare_web_services() {
+    # Package installation can start nginx before we deploy its sites.
+    remember_services nginx apache2
+    if [[ ${was_active[apache2]+set} || ${was_enabled[apache2]+set} ]]; then
+        rollback_scope=web
+        log 'Stopping Apache and disabling its autostart to free ports 80 and 443 for nginx.'
+        systemctl disable --now apache2
     fi
 }
 
 install_packages() {
-    local cmd
-    if [[ $packages == y ]]; then
-        log 'Installing dependencies.'
-        (
-            umask 022
-            export DEBIAN_FRONTEND=noninteractive
-            apt-get update
-            apt-get install -y ca-certificates curl jq nginx-full libnginx-mod-stream sqlite3 ufw certbot \
-                python3 python3-bcrypt mtr-tiny openssl cron iproute2 util-linux procps tar gzip tzdata
-        )
-    fi
-    for cmd in nginx systemctl ss sqlite3 jq flock curl openssl sort sha256sum tar gzip stat cmp \
-               dpkg install realpath sed awk mktemp timeout ufw crontab certbot python3 mtr \
-               useradd truncate getent ip sysctl; do
-        command -v "$cmd" >/dev/null || die "Missing dependency: $cmd"
-    done
-    python3 -I -c 'import bcrypt, sqlite3' || die 'Install python3-bcrypt and Python SQLite support.'
-    [[ -x /usr/bin/certbot && -x /usr/bin/flock ]] || die 'Check the Certbot and flock packages.'
-    quiet 'The packaged nginx configuration failed validation.' nginx -t
+    [[ $packages == y ]] || return 0
+    log 'Installing dependencies.'
+    (
+        umask 022
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update
+        apt-get install -y --no-upgrade ca-certificates curl jq nginx-full libnginx-mod-stream sqlite3 ufw certbot \
+            python3 apache2-utils mtr-tiny openssl cron logrotate iproute2 util-linux procps tar gzip tzdata
+    )
 }
 
-new_settings() {
+allocate_ports() {
     local name port attempt listeners
     local -A used=()
-    for port in 443 7443 8443 9443; do
-        listeners=$(ss -H -ltn "sport = :$port")
-        [[ -z $listeners ]] || die "Required TCP port $port is already in use."
+    for port in "${panel_port:-}" "${sub_port:-}" "${managed_tcp_ports[@]}"; do
+        if [[ -n $port ]]; then used[$port]=1; fi
     done
-    for name in panel_port sub_port ws_port trojan_port mtr_backend_port; do
+    for name in "$@"; do
         for ((attempt=0; attempt<100; attempt++)); do
             port=$((10000 + RANDOM % 22000))
             [[ -z ${used[$port]+set} ]] || continue
@@ -1729,30 +1334,188 @@ new_settings() {
         done
         (( attempt < 100 )) || die 'Could not allocate distinct local ports.'
     done
-    for name in panel_path sub_path json_path ws_path trojan_path xhttp_path; do
+}
+
+# Numeric-only paths are reserved for transport routes.
+random_panel_id() {
+    local value=''
+    while [[ ${#value} -ne 10 || $value != *[A-Za-z]* ]]; do
+        value=$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | cut -c1-10)
+    done
+    printf '%s' "$value"
+}
+
+new_settings() {
+    local name
+    allocate_ports panel_port sub_port ws_port trojan_port mtr_backend_port
+    panel_path=$(random_panel_id)
+    config_username=$(random_panel_id)
+    config_password=$(openssl rand -hex 18)
+    for name in sub_path json_path ws_path trojan_path xhttp_path; do
         printf -v "$name" 'p%s' "$(openssl rand -hex 12)"
         [[ ${!name} =~ ^p[a-f0-9]{24}$ ]] || die 'Could not generate a private path.'
     done
-    config_username=$(openssl rand -hex 7)
-    config_password=$(openssl rand -hex 18)
-    legacy_diag="/net-$(openssl rand -hex 12)/"
     web_cert="/etc/letsencrypt/live/$domain/fullchain.pem"
     web_key="/etc/letsencrypt/live/$domain/privkey.pem"
     sub_cert=$web_cert
     sub_key=$web_key
+    routes=("ws $ws_port /$ws_port/$ws_path" "grpc $trojan_port g$trojan_port-$trojan_path")
+    xhttp=("/$xhttp_path /dev/shm/uds2023.sock")
 }
 
-# Panel database and default inbounds
-configure_xui_db() {
-    local directory=${db%/*} path
-    [[ $db == /*/x-ui.db && ! -L $directory ]] || die 'Invalid 3x-ui database path.'
-    if [[ ! -e $directory ]]; then
-        mkdir -m 700 -- "$directory" || die 'Could not create the private 3x-ui database directory.'
+existing_settings() {
+    local requested_panel=$domain requested_reality=$reality_domain
+    inspect_database "$db"
+    if [[ ( -n $requested_panel && $domain != "$requested_panel" ) ||
+          ( -n $requested_reality && $reality_domain != "$requested_reality" ) ]]; then
+        log 'Keeping the domains from the database instead of the command-line domains.'
     fi
-    private_dir "$directory"
-    for path in "$db" "$db-wal" "$db-shm" "$db-journal"; do
-        [[ ! -e $path && ! -L $path ]] || die 'Refusing to overwrite an existing 3x-ui database.'
+    read_domains
+    allocate_ports mtr_backend_port
+    local site="$ngx/sites-available/$old_domain"
+    if [[ -f $site ]]; then
+        legacy_diag=$(awk '$1=="location" && $2=="=" && $3 ~ /^\/net-[A-Za-z0-9]+\/$/ {print $3; exit}' "$site")
+    fi
+    if grep -Fq 'location = /__clash_api {' "$ngx/snippets/includes.conf" 2>/dev/null; then native_clash=0; fi
+    log "Keeping the existing panel at $domain and REALITY at $reality_domain."
+}
+
+# Fresh inputs are generated alphanumeric strings, numeric ports, validated DNS names
+# and Xray keys. Keep them out of external command arguments and SQL text.
+write_panel_config() {
+    local xray=$1 hash keys private public id
+    local -a short_ids=()
+    hash=$(htpasswd -niB -C 12 x <<<"$config_password") ||
+        die 'Could not hash the panel password. Check the apache2-utils package.'
+    hash=${hash#x:}
+    [[ $hash =~ ^\$2[aby]\$12\$[./A-Za-z0-9]{53}$ ]] || die 'Could not hash the panel password.'
+
+    keys=$(timeout 30 "$xray" x25519)
+    private=$(awk '$1 == "PrivateKey:" {print $2}' <<<"$keys")
+    public=$(awk '$1 == "Password" && $2 == "(PublicKey):" {print $3}' <<<"$keys")
+    [[ $private =~ ^[A-Za-z0-9_-]{43}$ && $public =~ ^[A-Za-z0-9_-]{43}$ && $private != "$public" ]] ||
+        die 'Could not generate the REALITY key pair.'
+    for _ in {1..8}; do
+        id=$(openssl rand -hex 8)
+        short_ids+=("\"$id\"")
     done
+
+    local IFS=,
+    cat >"$stage/panel.json" <<EOF
+{
+  "username": "$config_username", "hash": "$hash", "domain": "$domain", "country": "$country_code",
+  "settings": {
+    "webPort": "$panel_port", "webListen": "127.0.0.1", "webDomain": "",
+    "webBasePath": "/$panel_path/", "webCertFile": "$web_cert", "webKeyFile": "$web_key",
+    "subPort": "$sub_port", "subListen": "127.0.0.1", "subDomain": "",
+    "subCertFile": "$sub_cert", "subKeyFile": "$sub_key", "subEnable": "true",
+    "subPath": "/$sub_path/", "subURI": "https://$domain/$sub_path/",
+    "subJsonPath": "/$json_path/", "subJsonURI": "https://$domain/$json_path/",
+    "subJsonEnable": "false", "subEnableRouting": "false",
+    "subEncrypt": "true", "subUpdates": "12", "subShowInfo": "true", "sessionMaxAge": "60",
+    "expireDiff": "0", "trafficDiff": "0", "remarkModel": "-ieo",
+    "pageSize": "50", "timeLocation": "Europe/Moscow", "datepicker": "gregorian"
+  },
+  "inbounds": [
+    {"name": "reality", "port": 8443, "protocol": "vless", "stream": {
+      "network": "tcp", "security": "reality",
+      "realitySettings": {
+        "show": false, "xver": 0, "target": "127.0.0.1:9443", "serverNames": ["$reality_domain"],
+        "privateKey": "$private", "minClient": "", "maxClient": "", "maxTimediff": 0,
+        "shortIds": [${short_ids[*]}],
+        "settings": {"publicKey": "$public", "fingerprint": "firefox", "serverName": "", "spiderX": "/"}
+      },
+      "tcpSettings": {"acceptProxyProtocol": true, "header": {"type": "none"}}
+    }},
+    {"name": "ws", "port": $ws_port, "protocol": "vless", "stream": {
+      "network": "ws", "security": "none", "sockopt": {"trustedXForwardedFor": ["X-Real-IP"]},
+      "wsSettings": {"acceptProxyProtocol": false, "path": "/$ws_port/$ws_path", "host": "$domain", "headers": {}}
+    }},
+    {"name": "xhttp", "port": 0, "protocol": "vless", "stream": {
+      "network": "xhttp", "security": "none",
+      "xhttpSettings": {
+        "path": "/$xhttp_path", "host": "$domain", "headers": {}, "scMaxBufferedPosts": 30,
+        "scMaxEachPostBytes": "1000000", "noSSEHeader": false, "xPaddingBytes": "100-1000", "mode": "packet-up"
+      },
+      "sockopt": {
+        "acceptProxyProtocol": false, "tcpFastOpen": true, "mark": 0, "tproxy": "off",
+        "tcpMptcp": true, "tcpNoDelay": true, "domainStrategy": "UseIP", "tcpMaxSeg": 1440,
+        "dialerProxy": "", "tcpKeepAliveInterval": 0, "tcpKeepAliveIdle": 300,
+        "tcpUserTimeout": 10000, "tcpcongestion": "bbr", "V6Only": false,
+        "tcpWindowClamp": 600, "interface": ""
+      }
+    }},
+    {"name": "trojan-grpc", "port": $trojan_port, "protocol": "trojan", "stream": {
+      "network": "grpc", "security": "none", "sockopt": {"trustedXForwardedFor": ["X-Real-IP"]},
+      "grpcSettings": {"serviceName": "g$trojan_port-$trojan_path", "authority": "$domain", "multiMode": false}
+    }}
+  ]
+}
+EOF
+}
+
+# One transaction. The shell's readfile() reads only the two private staged files.
+seed_panel_db() (
+    cd "$stage" || exit 1
+    sqlite3 -batch -bail -init /dev/null "$db" <<'SQL'
+PRAGMA trusted_schema=OFF;
+PRAGMA temp_store=MEMORY;
+BEGIN IMMEDIATE;
+CREATE TEMP TABLE checks (ok INTEGER NOT NULL CHECK (ok = 1));
+INSERT INTO checks SELECT NOT EXISTS(SELECT 1 FROM users)
+    AND NOT EXISTS(SELECT 1 FROM inbounds) AND NOT EXISTS(SELECT 1 FROM hosts);
+
+CREATE TEMP TABLE panel (data TEXT NOT NULL, clash TEXT NOT NULL);
+INSERT INTO panel VALUES (CAST(readfile('panel.json') AS TEXT), CAST(readfile('clash.json') AS TEXT));
+INSERT INTO users (id, username, password) SELECT 1, data->>'username', data->>'hash' FROM panel;
+
+-- Keep release defaults outside the settings managed by the installer.
+CREATE TEMP TABLE defaults AS
+    SELECT key, value FROM panel, json_each(data, '$.settings')
+    UNION ALL SELECT key, value FROM panel, json_each(clash);
+DELETE FROM settings WHERE key IN (SELECT key FROM defaults);
+INSERT INTO settings (key, value) SELECT key, value FROM defaults;
+
+CREATE TEMP TABLE routes AS
+    SELECT value->>'name' AS name, value->>'port' AS port,
+           value->>'protocol' AS protocol, value->>'stream' AS stream,
+           data->>'domain' AS domain, data->>'country' AS country
+    FROM panel, json_each(data, '$.inbounds') ORDER BY key;
+
+-- Regional indicator symbols start 127397 code points above uppercase ASCII.
+INSERT INTO inbounds (user_id, up, down, total, remark, enable, expiry_time, listen,
+                      port, protocol, settings, stream_settings, tag, sniffing)
+SELECT 1, 0, 0, 0,
+       CASE WHEN country GLOB '[A-Z][A-Z]' THEN char(unicode(country)+127397, unicode(substr(country,2))+127397)
+            ELSE '🌐' END || ' ' || name,
+       port != 0, 0, iif(port=0, '/dev/shm/uds2023.sock,0666', '127.0.0.1'),
+       port, protocol, iif(protocol='vless', '{"clients":[],"fallbacks":[],"decryption":"none"}',
+                                             '{"clients":[],"fallbacks":[]}'),
+       stream, iif(port=0, 'inbound-/dev/shm/uds2023.sock,0666:0|', 'inbound-' || port),
+       json_object('enabled', json(iif(port=0,'true','false')),
+                   'destOverride', json_array('http','tls','quic','fakedns'),
+                   'metadataOnly', json('false'), 'routeOnly', json('false'))
+FROM routes ORDER BY rowid;
+
+-- Use the IDs assigned by SQLite. WebSocket Upgrade requires HTTP/1.1.
+INSERT INTO hosts (inbound_id, group_id, sort_order, remark, address, port, security, fingerprint, alpn)
+SELECT i.id, lower(hex(randomblob(8))), 0, replace(r.name,'-grpc',''), r.domain, 443,
+       iif(r.name='reality','same','tls'), iif(r.name='reality','','firefox'),
+       CASE r.name WHEN 'reality' THEN '[]' WHEN 'ws' THEN '["http/1.1"]' ELSE '["h2","http/1.1"]' END
+FROM routes r JOIN inbounds i ON i.port=r.port ORDER BY i.id;
+
+INSERT INTO checks SELECT (SELECT count(*) FROM users)=1 AND (SELECT count(*) FROM inbounds)=4
+    AND count(*)=4 AND count(DISTINCT group_id)=4 FROM hosts;
+COMMIT;
+SQL
+)
+
+configure_xui_db() {
+    local directory=${db%/*}
+    if [[ -d $directory ]]; then
+        stat -c '%u:%g %a' -- "$directory" >"$stage/db.directory"
+    fi
+    install -d -o root -g root -m 700 -- "$directory"
 
     # Initialize the release schema without starting the web server or creating
     # a default account. The separate "migrate" command imports legacy data.
@@ -1761,160 +1524,37 @@ configure_xui_db() {
     plain "$db"
     chmod 600 -- "$db" || die 'Could not restrict database permissions.'
 
-    # FD 3 carries generated values and FD 4 the native profile settings.
-    # Keep credentials and keys out of arguments, SQL text, the environment and logs.
-    if ! printf '%s\n' "$db" "$app/bin/xray-linux-$arch" "$config_username" "$config_password" \
-            "$domain" "$reality_domain" "$panel_port" "$sub_port" "$panel_path" "$sub_path" "$json_path" \
-            "$web_cert" "$web_key" "$sub_cert" "$sub_key" "$ws_port" "$ws_path" "$trojan_port" "$trojan_path" "$xhttp_path" \
-            "$country_code" |
-        python3 -I - 3<&0 4<"$stage/clash.json" 2>/dev/null <<'PY'
-import json
-import re
-import secrets
-import sqlite3
-import subprocess
-
-import bcrypt
-
-with open(3, encoding="utf-8") as values:
-    (database, xray, username, password, domain, reality_domain, panel_port, sub_port,
-     panel_path, sub_path, json_path, web_cert, web_key, sub_cert, sub_key,
-     ws_port, ws_path, trojan_port, trojan_path, xhttp_path, country_code) = values.read().splitlines()
-
-flag = "\U0001f310"
-if re.fullmatch("[A-Z]{2}", country_code):
-    flag = "".join(chr(0x1F1E6 + ord(letter) - ord("A")) for letter in country_code)
-
-if not username or not 1 <= len(password.encode()) <= 72:
-    raise ValueError("Invalid generated credentials")
-password_hash = bcrypt.hashpw(password.encode(), bcrypt.gensalt(rounds=12)).decode("ascii")
-output = subprocess.check_output([xray, "x25519"], text=True, timeout=30)
-private = re.search(r"^PrivateKey:\s+([\w-]{43})$", output, re.MULTILINE)
-public = re.search(r"^Password \(PublicKey\):\s+([\w-]{43})$", output, re.MULTILINE)
-if not private or not public or private[1] == public[1]:
-    raise ValueError("Invalid Xray key pair")
-
-settings = {
-    "webPort": panel_port, "webListen": "127.0.0.1", "webDomain": "",
-    "webBasePath": f"/{panel_path}/", "webCertFile": web_cert, "webKeyFile": web_key,
-    "subPort": sub_port, "subListen": "127.0.0.1", "subDomain": "",
-    "subCertFile": sub_cert, "subKeyFile": sub_key, "subEnable": "true",
-    "subPath": f"/{sub_path}/", "subURI": f"https://{domain}/{sub_path}/",
-    "subJsonPath": f"/{json_path}/", "subJsonURI": f"https://{domain}/{json_path}/",
-    "subJsonEnable": "false", "subEnableRouting": "false",
-    "subEncrypt": "true", "subUpdates": "12", "subShowInfo": "true", "sessionMaxAge": "60",
-    "expireDiff": "0", "trafficDiff": "0", "remarkModel": "-ieo",
-    "pageSize": "50", "timeLocation": "Europe/Moscow", "datepicker": "gregorian",
-}
-with open(4, encoding="utf-8") as profile:
-    settings.update(json.load(profile))
-
-def inbound(name, port, stream, protocol="vless", socket=None):
-    listen = socket or "127.0.0.1"
-    tag = f"inbound-{socket}:0|" if socket else f"inbound-{port}"
-    config = {"clients": [], "fallbacks": []}
-    if protocol == "vless":
-        config["decryption"] = "none"
-    sniffing = {
-        "enabled": bool(socket), "destOverride": ["http", "tls", "quic", "fakedns"],
-        "metadataOnly": False, "routeOnly": False,
-    }
-    row = db.execute("""
-        INSERT INTO inbounds (user_id, up, down, total, remark, enable, expiry_time, listen,
-                              port, protocol, settings, stream_settings, tag, sniffing)
-        VALUES (1, 0, 0, 0, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
-    """, (f"{flag} {name}", not socket, listen, port, protocol, json.dumps(config),
-          json.dumps(stream), tag, json.dumps(sniffing)))
-
-    # TLS terminates at nginx. WebSocket Upgrade requires HTTP/1.1 in the client profile.
-    reality = stream["security"] == "reality"
-    alpn = [] if reality else ["h2", "http/1.1"]
-    if stream["network"] == "ws":
-        alpn = ["http/1.1"]
-    db.execute("""
-        INSERT INTO hosts (inbound_id, group_id, sort_order, remark, address, port, security, fingerprint, alpn)
-        VALUES (?, ?, 0, ?, ?, 443, ?, ?, ?)
-    """, (row.lastrowid, secrets.token_hex(8), name.split("-")[0], domain,
-          "same" if reality else "tls", "" if reality else "firefox",
-          json.dumps(alpn)))
-
-with sqlite3.connect(database) as db:
-    db.execute("PRAGMA trusted_schema=OFF")
-    db.execute("BEGIN IMMEDIATE")
-    if db.execute("""SELECT EXISTS(SELECT 1 FROM users) OR EXISTS(SELECT 1 FROM inbounds)
-                            OR EXISTS(SELECT 1 FROM hosts)""").fetchone()[0]:
-        raise ValueError("Expected a fresh database")
-    db.execute("INSERT INTO users (id, username, password) VALUES (1, ?, ?)", (username, password_hash))
-
-    # Replace seeded paths once, preserving any other release defaults.
-    db.executemany("DELETE FROM settings WHERE key=?", [(key,) for key in settings])
-    db.executemany("INSERT INTO settings (key, value) VALUES (?, ?)", settings.items())
-
-    inbound("reality", 8443, {
-        "network": "tcp", "security": "reality",
-        "realitySettings": {
-            "show": False, "xver": 0, "target": "127.0.0.1:9443", "serverNames": [reality_domain],
-            "privateKey": private[1], "minClient": "", "maxClient": "", "maxTimediff": 0,
-            "shortIds": [secrets.token_hex(8) for _ in range(8)],
-            "settings": {"publicKey": public[1], "fingerprint": "firefox", "serverName": "", "spiderX": "/"},
-        },
-        "tcpSettings": {"acceptProxyProtocol": True, "header": {"type": "none"}},
-    })
-    # Only loopback WS and gRPC use this trust setting. nginx overwrites both
-    # X-Real-IP and X-Forwarded-For with the address from the stream proxy.
-    proxy_sockopt = {"trustedXForwardedFor": ["X-Real-IP"]}
-    inbound("ws", int(ws_port), {
-        "network": "ws", "security": "none",
-        "sockopt": proxy_sockopt,
-        "wsSettings": {
-            "acceptProxyProtocol": False, "path": f"/{ws_port}/{ws_path}", "host": domain, "headers": {},
-        },
-    })
-    inbound("xhttp", 0, {
-        "network": "xhttp", "security": "none",
-        "xhttpSettings": {
-            "path": f"/{xhttp_path}", "host": domain, "headers": {}, "scMaxBufferedPosts": 30,
-            "scMaxEachPostBytes": "1000000", "noSSEHeader": False, "xPaddingBytes": "100-1000",
-            "mode": "packet-up",
-        },
-        "sockopt": {
-            "acceptProxyProtocol": False, "tcpFastOpen": True, "mark": 0, "tproxy": "off",
-            "tcpMptcp": True, "tcpNoDelay": True, "domainStrategy": "UseIP", "tcpMaxSeg": 1440,
-            "dialerProxy": "", "tcpKeepAliveInterval": 0, "tcpKeepAliveIdle": 300,
-            "tcpUserTimeout": 10000, "tcpcongestion": "bbr", "V6Only": False,
-            "tcpWindowClamp": 600, "interface": "",
-        },
-    }, socket="/dev/shm/uds2023.sock,0666")
-    inbound("trojan-grpc", int(trojan_port), {
-        "network": "grpc", "security": "none",
-        "sockopt": proxy_sockopt,
-        "grpcSettings": {
-            # A single service name keeps Xray's Tun and TunMulti methods distinct.
-            "serviceName": f"g{trojan_port}-{trojan_path}", "authority": domain, "multiMode": False,
-        },
-    }, protocol="trojan")
-
-    counts = db.execute("""SELECT (SELECT count(*) FROM users), (SELECT count(*) FROM inbounds),
-                                  count(*), count(DISTINCT group_id) FROM hosts""").fetchone()
-    if counts != (1, 4, 4, 4):
-        raise ValueError("Incomplete panel configuration")
-PY
-    then
-        die 'Could not provision the panel account, subscriptions and Xray inbounds.'
-    fi
+    seed_panel_db || die 'Could not provision the panel account, subscriptions and Xray inbounds.'
 }
 
-render_fresh_nginx() {
-    local legacy_diag=$1 version agh_path='' agh_include='' h2_on='' h2_listen=' http2'
-    local -a sections=(panel reality shared stream http80 maps)
-    local shared_include='include /etc/nginx/snippets/includes.conf;'
-    version=$(nginx -v 2>&1) || die 'Could not identify nginx.'
-    [[ $version =~ nginx/([0-9]+\.[0-9]+\.[0-9]+) ]] || die 'Unrecognized nginx version.'
-    if dpkg --compare-versions "${BASH_REMATCH[1]}" ge 1.25.1; then
-        h2_on='http2 on;'
-        h2_listen=''
+# Apply the compatibility edits only to the pinned diagnostics assets.
+render_diagnostics() {
+    sed -e "s|__DIAG_PATH__|/$panel_path/diag/|g" \
+        -e "s|__SERVER_DOMAIN__|$domain|g" \
+        -e "s|__SERVER_IP__|$panel_address|g" \
+        -e "/^[(]async function detectIP() {/,/^})();$/c\\
+(async function detectIP() {\\
+  try {\\
+    const r = await fetch('/$panel_path/diag/api/st/getip');\\
+    if (r.ok) document.getElementById('client-ip').textContent = await r.text();\\
+  } catch {}\\
+})();" "$stage/index" >"$stage/page"
+
+    sed -E \
+        -e 's/ or parsed\.path\.endswith\("[^"]+"\)//g' \
+        -e 's/\[0-9\]\{1,2\}/[0-9]{1,3}/g' \
+        -e 's/1-2 digit/1-3 digit/g' \
+        -e 's/if addr.is_reserved:/if addr.is_reserved or not addr.is_global:/' \
+        -e '/log\.info\("MTR request from/d' -e '/log\.info\("Running mtr:/d' \
+        -e 's/except \(ValueError, json.JSONDecodeError\)/except (ValueError, json.JSONDecodeError, AttributeError)/' \
+        -e 's/if content_length > 200:/if not 0 <= content_length <= 200:/' \
+        -e 's/mtr exited \{result.returncode\}: \{error\[:500\]\}/mtr exited {result.returncode}/' \
+        "$stage/backend" >"$stage/helper"
+    if (( native_clash )); then
+        # The verified upstream helper bundles a legacy YAML handler.
+        # On native installations keep the worker limited to diagnostics.
+        sed -i '/Clash subscription generator/,/^            return$/d' "$stage/helper"
     fi
-    _nginx_render_files
 }
 
 fetch_asset() {
@@ -1934,20 +1574,18 @@ prepare_assets() {
     local site
     printf -v site 'site-%02d' "$((RANDOM % 50 + 1))"
     fetch_asset "fake-sites/$site/index.html" "$stage/cover"
-    fetch_asset clash/clash.yaml "$stage/template"
-    native_clash_rules "$stage/template" "$stage/clash-native.yaml" ||
-        die 'Unexpected Clash template checksum or routing configuration.'
-    native_clash_settings "$stage/clash-native.yaml" true >"$stage/clash.json"
-    native_clash_valid <"$stage/clash.json" || die 'Invalid native Clash settings.'
+    if (( !keep_db )); then
+        fetch_asset clash/clash.yaml "$stage/template"
+        native_clash_rules "$stage/template" "$stage/clash-native.yaml" ||
+            die 'Unexpected Clash template checksum or routing configuration.'
+        native_clash_settings "$stage/clash-native.yaml" true >"$stage/clash.json"
+        native_clash_valid <"$stage/clash.json" || die 'Invalid native Clash settings.'
+    fi
     fetch_asset diagnostics/index.html "$stage/index" 81c23969052ce49d5a219a8d39fdb4ae8a30596048f959500ca2a85aec4c22f2
     fetch_asset diagnostics/librespeed/speedtest.js "$stage/speedtest.js" 547fe95eac9c25c1894a479c7189fff4ea3150d42108abb357644a665e4640c2
     fetch_asset diagnostics/librespeed/speedtest_worker.js "$stage/speedtest_worker.js" 1474191964a47cda84011070415a1a622f8d139a17a3ed8af7d22adfa8473b34
-    fetch_asset diagnostics/mtr-backend.py "$stage/backend"
-    sed -e "s|__DIAG_PATH__|/$panel_path/diag/|g" -e "s|__SERVER_DOMAIN__|$domain|g" \
-        -e "s|__SERVER_IP__|$panel_address|g" "$stage/index" >"$stage/html"
-    # Only render the helper when the backend matches the reviewed SHA-256 digest.
-    render_diagnostics "$stage/html" "$stage/backend"
-    [[ -s $stage/helper ]] || die 'Unrecognized MTR backend checksum.'
+    fetch_asset diagnostics/mtr-backend.py "$stage/backend" eaa4efa88a9447b80369ce50a86d8e105ebc06335a9706cb6251fe0ea06f7a0f
+    render_diagnostics
     cat >"$stage/mtr-backend.service" <<EOF
 [Unit]
 Description=3x-ui-pro MTR diagnostics backend
@@ -1984,7 +1622,7 @@ SyslogIdentifier=mtr-backend
 [Install]
 WantedBy=multi-user.target
 EOF
-    plan_file /var/www/html/index.html "$stage/cover" 644
+    plan_file "$cover_root/index.html" "$stage/cover" 644
     plan_file "$diag/index.html" "$stage/page" 644
     plan_file "$diag/speedtest.js" "$stage/speedtest.js" 644
     plan_file "$diag/speedtest_worker.js" "$stage/speedtest_worker.js" 644
@@ -1992,35 +1630,217 @@ EOF
     plan_file "$units/mtr-backend.service" "$stage/mtr-backend.service" 644
 }
 
+prepare_logrotate() {
+    local rule=/etc/logrotate.d/nginx
+    cat >"$stage/logrotate" <<'EOF'
+/var/log/nginx/*.log {
+    daily
+    rotate 14
+    maxage 14
+    missingok
+    ifempty
+    compress
+    delaycompress
+    create 0640 www-data adm
+    sharedscripts
+    prerotate
+        if [ -d /etc/logrotate.d/httpd-prerotate ]; then
+            run-parts /etc/logrotate.d/httpd-prerotate
+        fi
+    endscript
+    postrotate
+        if systemctl is-active --quiet nginx; then nginx -s reopen; fi
+    endscript
+}
+EOF
+    cmp -s "$stage/logrotate" "$rule" || plan_file "$rule" "$stage/logrotate" 644
+}
+
+# Use an explicit file list for both replacement and rollback. Never clear a
+# webroot, nginx directory, systemd directory or database folder recursively.
+plan_replacement() {
+    local path name dir
+    targets=("${!changes[@]}" "${src[@]}" "$app/bin/config.json"
+             "$db" "$db-wal" "$db-shm" "$db-journal" "$diag"/testfiles/test-{15k,17k,100m,1g}.bin)
+    for name in panel reality maps http80; do
+        targets+=("$ngx/sites-enabled/${src[$name]##*/}")
+    done
+    for name in "$old_domain" "$old_reality_domain"; do
+        [[ -n $name && $name != "$domain" && $name != "$reality_domain" ]] || continue
+        targets+=("$ngx/sites-available/$name" "$ngx/sites-enabled/$name")
+    done
+    if (( !keep_db )); then targets+=("$credentials"); fi
+    if (( !keep_db && (db_selected || reinstall) )); then
+        if (( reinstall )) && grep -Fq 'location = /__clash_api {' "${src[shared]}" 2>/dev/null; then
+            targets+=(/var/www/subpage/clash.yaml.tpl)
+        fi
+        # Detach only the previous database's active pointers. Keep the snapshots.
+        for path in "$backup_root"/3x-ui-pro-{tgproxy,clash,watchdog}/current \
+                    "$units/x-ui.service.d/30-xui-watchdog.conf"; do
+            if [[ -f $path ]]; then targets+=("$path"); fi
+        done
+    fi
+
+    save_previous=$db_selected
+    for path in "${targets[@]}"; do
+        dir=${path%/*}
+        [[ $(realpath -m -- "$dir") == "$dir" ]] || die "Unsafe destination directory: $dir"
+        # A stock nginx rule only needs a temporary copy for rollback.
+        if [[ $path == /etc/logrotate.d/nginx && -f $path && ! -L $path ]] &&
+            dpkg-query -W -f='${Conffiles}\n' nginx-common 2>/dev/null |
+            awk -v file="$path" '$1 == file {print $2 "  " file}' | md5sum --check --status 2>/dev/null; then
+            continue
+        fi
+        if [[ -f $path || -L $path ]]; then save_previous=1; fi
+    done
+    # Keep the packaged default link for rollback without triggering a permanent backup.
+    path="$ngx/sites-enabled/default"
+    if [[ -L $path && $(readlink -m -- "$path") == "$ngx/sites-available/default" ]]; then targets+=("$path"); fi
+}
+
+stop_writers() {
+    local service
+    for service in x-ui mtr-backend; do
+        # A unit waiting for RestartSec is not active, but can reopen the database.
+        if [[ -f $units/$service.service ]] || systemctl is-active --quiet "$service"; then
+            systemctl stop "$service" || return 1
+        fi
+    done
+}
+
+prepare_replacement() {
+    local path
+    if (( save_previous )); then
+        mkdir -p -- "$backup_root"
+        previous=$(mktemp -d -- "$backup_root/3x-ui-pro-reinstall.XXXXXXXX")
+        log "Saving replaced files and any database in $previous."
+    else
+        previous="$stage/previous"
+        mkdir -m 700 -- "$previous"
+    fi
+    remember_services x-ui mtr-backend cron
+    rollback_scope=restart
+    stop_writers
+    # A panel that was still starting could have initialized SQLite while we downloaded the release.
+    if (( db_selected )); then
+        plain "$db"
+    elif [[ -e $db || -L $db ]]; then
+        die 'A database appeared during installation. Run the installer again to choose whether to keep it.'
+    fi
+
+    # Snapshot SQLite together with its journal after the writer has stopped.
+    for path in "$ngx/nginx.conf" "${targets[@]}"; do
+        if [[ -e $path || -L $path ]]; then
+            mkdir -p -- "$previous${path%/*}"
+            cp -a -- "$path" "$previous$path"
+        fi
+    done
+    rollback_scope=installation
+    for path in "${targets[@]}"; do
+        if (( keep_db )) && [[ $path == "$db" || $path == "$db-"* ]]; then continue; fi
+        # Keep nginx routing and log rotation in place until their atomic replacement.
+        case $path in
+            "${src[maps]}"|"${src[http80]}"|/etc/logrotate.d/nginx) [[ -L $path ]] || continue ;;
+        esac
+        rm -f -- "$path"
+    done
+}
+
+restore_installation() {
+    local service path owner mode failed=0 db_failed=0
+    # Release the ports before restoring Apache, even if package setup failed.
+    if [[ ! ${was_active[nginx]+set} ]] && systemctl is-active --quiet nginx; then
+        systemctl stop nginx || failed=1
+    fi
+    if [[ ! ${was_enabled[nginx]+set} ]] && systemctl is-enabled --quiet nginx 2>/dev/null; then
+        systemctl disable nginx || failed=1
+    fi
+    if [[ $rollback_scope == installation ]]; then
+        stop_writers || return 1
+        if (( cron_pending )); then
+            if (read_cron "$stage/cron.current") && cmp -s "$stage/cron.current" "$stage/cron.after"; then
+                crontab "$stage/cron.before" || failed=1
+            elif ! cmp -s "$stage/cron.current" "$stage/cron.before"; then
+                log "Review the original crontab in $stage/cron.before."
+                failed=1
+            fi
+        fi
+        for service in x-ui mtr-backend cron; do
+            if [[ ! ${was_enabled[$service]+set} ]] && systemctl is-enabled --quiet "$service"; then
+                systemctl disable "$service" || failed=1
+            fi
+        done
+        for path in "${targets[@]}"; do
+            if rm -f -- "$path"; then
+                if [[ ! -e $previous$path && ! -L $previous$path ]]; then continue; fi
+                if cp -a -- "$previous$path" "$path"; then continue; fi
+            fi
+            failed=1
+            if [[ $path == "$db" || $path == "$db-"* ]]; then db_failed=1; fi
+        done
+        if [[ -s $stage/db.directory ]]; then
+            read -r owner mode <"$stage/db.directory"
+            chown "$owner" -- "${db%/*}" && chmod "$mode" -- "${db%/*}" || failed=1
+        fi
+        put_file "$previous$ngx/nginx.conf" "$ngx/nginx.conf" || failed=1
+        systemctl daemon-reload || failed=1
+        if [[ ! ${was_active[cron]+set} ]] && systemctl is-active --quiet cron; then
+            systemctl stop cron || failed=1
+        fi
+    fi
+    for service in x-ui mtr-backend; do
+        if (( db_failed )) && [[ $service == x-ui ]]; then continue; fi
+        if [[ ${was_active[$service]+set} ]]; then systemctl start "$service" || failed=1; fi
+    done
+    if [[ $rollback_scope == installation && ${was_active[nginx]+set} ]]; then
+        nginx -t >"$stage/restore.log" 2>&1 && restart_nginx || failed=1
+    fi
+    # If both servers were active, restore nginx's original listeners first.
+    if [[ ${was_enabled[apache2]+set} ]]; then systemctl enable apache2 || failed=1; fi
+    if [[ ${was_active[apache2]+set} ]]; then systemctl start apache2 || failed=1; fi
+    return "$failed"
+}
+
+# Report bind errors before rollback changes the listeners and starts nginx again.
+restart_nginx() {
+    local since
+    since=$(date '+%Y-%m-%d %H:%M:%S')
+    systemctl restart nginx && return 0
+    journalctl -q -u nginx.service --since "$since" --no-pager -o cat 2>/dev/null |
+        awk '/bind\(\) to / && !seen[$0]++' >&2 || true
+    log 'nginx failed to start. Current TCP listeners on ports 80, 443, 7443 and 9443:'
+    ss -H -ltnp '( sport = :80 or sport = :443 or sport = :7443 or sport = :9443 )' >&2 || true
+    return 1
+}
+
 # Public HTTP challenge and certificate issuance
+deploy_nginx() {
+    local section
+    for section in "$@"; do
+        put_file "${dst[$section]}" "${src[$section]}" 640
+        case $section in
+            maps|http80|panel|reality) ln -s "${src[$section]}" "$ngx/sites-enabled/" ;;
+        esac
+    done
+    quiet 'The installed nginx configuration failed validation.' nginx -t
+    restart_nginx
+}
+
 prepare_webroot() {
-    local path agh_path=''
-    install -d -m 755 /var/www/html "$ngx/stream-enabled"
-    mkdir -p "$stage/nginx/sites" "$stage/nginx/streams"
-    cp -p "$ngx/nginx.conf" "$stage/nginx.original"
+    install -d -m 755 "$cover_root" "$ngx/stream-enabled"
     sed -E 's/^([[:space:]]*)worker_connections[[:space:]]+[0-9]+;/\1worker_connections 4096;/' \
-        "$stage/nginx.original" >"$stage/nginx.conf"
+        "$previous$ngx/nginx.conf" >"$stage/nginx.conf"
     # x-ui-tgproxy.sh checks the exact single-line stream include.
-    cat >>"$stage/nginx.conf" <<'EOF'
+    if ! grep -Fxq 'stream { include /etc/nginx/stream-enabled/*.conf; }' "$stage/nginx.conf"; then
+        cat >>"$stage/nginx.conf" <<'EOF'
 
 # 3x-ui-pro stream routing
 stream { include /etc/nginx/stream-enabled/*.conf; }
 EOF
-    _nginx_maps >"${dst[maps]}"
-    _nginx_http80 >"${dst[http80]}"
-    if [[ -L $ngx/sites-enabled/default ]]; then
-        readlink "$ngx/sites-enabled/default" >"$stage/default"
     fi
-    rollback_scope=nginx
     put_file "$stage/nginx.conf" "$ngx/nginx.conf" 644
-    if [[ -s $stage/default ]]; then unlink "$ngx/sites-enabled/default"; fi
-    for path in maps http80; do
-        put_file "${dst[$path]}" "${src[$path]}" 640
-        ln -s "${src[$path]}" "$ngx/sites-enabled/"
-    done
-    quiet 'The HTTP challenge configuration failed validation.' nginx -t
+    deploy_nginx maps http80
     systemctl enable nginx
-    systemctl restart nginx
 }
 
 # UFW can update an existing rule in place, including its comment. Preserve
@@ -2091,21 +1911,29 @@ configure_firewall() {
     local path ssh_port=22 enabled=no
     if [[ -n ${SSH_CONNECTION:-} ]]; then
         ssh_port=${SSH_CONNECTION##* }
-        _upgrade_db_port "$ssh_port" || die 'Could not identify the SSH port.'
+        if ! valid_port "$ssh_port"; then
+            log 'WARNING: Cannot identify the SSH port. Leaving UFW unchanged.'
+            return
+        fi
     fi
     firewall_backup="$stage/ufw.before"
     mkdir -m 700 -- "$firewall_backup"
-    ufw status >"$firewall_backup/status"
+    if ! ufw status >"$firewall_backup/status"; then
+        log 'WARNING: UFW is unavailable. Allow TCP ports 80 and 443 in your firewall.'
+        return
+    fi
     firewall_initial=$(awk '/^Status: / {print $2}' "$firewall_backup/status")
-    [[ $firewall_initial == active || $firewall_initial == inactive ]] || die 'Could not determine UFW status.'
-    firewall_expected=$(firewall_state) || die 'Unexpected UFW configuration files.'
+    if [[ $firewall_initial != active && $firewall_initial != inactive ]] || ! firewall_expected=$(firewall_state); then
+        log 'WARNING: Could not save the UFW configuration. Leaving UFW unchanged.'
+        return
+    fi
     firewall_original=$firewall_expected
     for path in "${firewall_files[@]}"; do
         if [[ -e $path ]]; then cp -p -- "$path" "$firewall_backup/"; fi
     done
     if [[ $firewall_initial == active ]]; then enabled=yes; fi
     grep -Eiq "^ENABLED=${enabled}[[:space:]]*$" "$firewall_backup/ufw.conf" ||
-        die 'UFW status differs from its boot configuration. Resolve the discrepancy before installing.'
+        log 'WARNING: The current UFW status differs from its boot configuration.'
     if [[ $firewall_initial == inactive ]]; then
         change_firewall allow "$ssh_port/tcp"
         change_firewall default deny incoming
@@ -2124,17 +1952,8 @@ issue_certificates() {
             certbot certonly --non-interactive --agree-tos --register-unsafely-without-email \
                 --webroot -w /var/www/html --cert-name "$name" -d "$name" --keep-until-expiring
         )
-        [[ -s /etc/letsencrypt/live/$name/privkey.pem && -s /etc/letsencrypt/renewal/$name.conf ]] ||
-            die 'Certificate key or renewal configuration missing.'
-        quiet 'A certificate is invalid or expires within an hour.' openssl x509 \
-            -in "/etc/letsencrypt/live/$name/fullchain.pem" -checkend 3600 -checkhost "$name" -noout
     done
     install -d -m 755 "${deploy_hook%/*}"
-    prepare_deploy_hook
-    read_cron "$stage/cron.before"
-    cp "$stage/cron.before" "$stage/cron.after"
-    append_renewal_jobs
-    cron_change=1
 }
 
 deploy_files() {
@@ -2142,63 +1961,31 @@ deploy_files() {
     if ! id mtr-backend >/dev/null 2>&1; then
         useradd --system --user-group --no-create-home --shell /usr/sbin/nologin mtr-backend
     fi
-    getent group mtr-backend >/dev/null || die 'Missing mtr-backend group.'
     install -d -m 755 "$app" "$app/bin" "$units/x-ui.service.d" "${helper%/*}" \
         "$diag" "$diag/testfiles"
+    mkdir -p -m 755 /etc/logrotate.d
     for size in 15K 17K 100M 1G; do
         path="$diag/testfiles/test-${size,,}.bin"
         truncate -s "$size" "$path"
         chmod 644 "$path"
     done
     for path in "${!changes[@]}"; do
-        require_absent "$path"
         put_file "${changes[$path]}" "$path" "${modes[$path]}"
     done
 }
 
-prepare_panel_routes() {
-    configure_xui_db
-    inspect_database "$db"
-    (( !bind_change && reality_enabled && !enabled_xhttp && !extra_count && ${#enabled_tcp_ports[@]} == 3 )) ||
-        die 'Unexpected listening addresses or transport configuration.'
-    check_public_hosts "$db"
-    check_xray_template
-    active_ports=("${enabled_tcp_ports[@]}")
-    render_fresh_nginx "$legacy_diag"
-    test_nginx_candidate
-}
-
-enable_panel_routes() {
-    local name
-    for name in panel reality shared stream; do
-        put_file "${dst[$name]}" "${src[$name]}" 640
-    done
-    for name in panel reality; do
-        ln -s "${src[$name]}" "$ngx/sites-enabled/"
-    done
-    quiet 'The installed nginx configuration failed validation.' nginx -t
-    systemctl restart nginx
-}
-
 activate_installation() {
-    prepare_panel_routes
     systemctl daemon-reload
     systemctl enable --now x-ui mtr-backend cron
-    wait_ready backends_ready 'The panel, subscriptions, Xray or diagnostics service did not start.'
-
-    enable_panel_routes
-    wait_ready frontend_ready 'Could not verify the public TLS routes, subscriptions or diagnostics access restrictions.'
-    check_stream
-    check_clash
-    check_public_hosts "$db"
-    sleep 2
-    backends_ready && frontend_ready || die 'The services failed the follow-up check.'
-
-    check_cron_unchanged
+    deploy_nginx panel reality shared stream
+    # Merge any changes made by the operator during downloads or certificate issuance.
+    prepare_cron
+    cp -p -- "$stage/cron.before" "$previous/cron.before"
+    cron_pending=1
     crontab "$stage/cron.after"
 }
 
-tune_system() {
+prepare_tuning() {
     cat >"$stage/tuning" <<'EOF'
 net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
@@ -2210,9 +1997,7 @@ net.core.wmem_max=16777216
 net.ipv4.tcp_rmem=4096 87380 16777216
 net.ipv4.tcp_wmem=4096 65536 16777216
 EOF
-    put_file "$stage/tuning" "$tuning" 644
-    sysctl -p "$tuning" >"$stage/tuning.log" 2>&1 ||
-        log 'Some network tuning options are unavailable on this kernel. Review the sysctl drop-in.'
+    plan_file "$tuning" "$stage/tuning" 644
 }
 
 # Update only the transport locations in an existing native nginx snippet.
@@ -2260,9 +2045,8 @@ check_route_listeners() {
 }
 
 sync_panel_routes() {
-    local name proxy_headers grpc_headers original="$stage/shared.original" inventory
+    local name proxy_headers grpc_headers original="$stage/shared.original"
     plain "$db"
-    inventory=$(_upgrade_db_inventory "$db") || die 'Could not read the panel routes.'
     inspect_database "$db"
     (( !bind_change )) || die 'Use 127.0.0.1 for the panel, subscriptions and managed TCP inbounds.'
     if (( extra_count )); then log "Leaving $extra_count other inbounds outside the managed routes."; fi
@@ -2294,7 +2078,7 @@ sync_panel_routes() {
     grep -Fq 'include /etc/nginx/snippets/includes.conf;' "${src[panel]}" ||
         die 'The panel site does not include the managed routes.'
     test_nginx_candidate
-    [[ $inventory == "$(_upgrade_db_inventory "$db")" ]] || die 'The panel routes changed. Run --sync-routes again.'
+    [[ $db_inventory == "$(read_inventory "$db")" ]] || die 'The panel routes changed. Run --sync-routes again.'
     check_route_listeners
     cmp -s -- "$original" "${src[shared]}" || die 'The nginx snippet changed during route preparation.'
     rollback_scope=routes
@@ -2324,6 +2108,8 @@ remove_sites() {
 }
 
 remove_panel() {
+    local arch
+    arch=$(release_arch)
     systemctl disable --now x-ui.service mtr-backend.service >/dev/null 2>&1 || true
     if systemctl is-active --quiet x-ui || systemctl is-active --quiet mtr-backend; then
         log 'Could not stop the panel or diagnostics. Keeping the panel files.'
@@ -2331,8 +2117,14 @@ remove_panel() {
     fi
     rm -f -- "$units/x-ui.service" "$units/x-ui.service.d/10-xui-sandbox.conf" \
         "$units/mtr-backend.service" "$helper" /usr/bin/x-ui "$deploy_hook" \
-        /var/www/html/index.html "$credentials" "$tuning"
-    rm -rf -- /etc/x-ui "$app" "$diag"
+        "$cover_root/index.html" "$credentials" "$tuning" \
+        "$db" "$db-wal" "$db-shm" "$db-journal" \
+        "$app/x-ui" "$app/x-ui.sh" "$app/x-ui.service.debian" \
+        "$app/bin/xray-linux-$arch" "$app/bin/mtg-linux-$arch" \
+        "$app/bin/"{geoip.dat,geosite.dat,config.json} \
+        "$diag/"{index.html,speedtest.js,speedtest_worker.js} \
+        "$diag"/testfiles/test-{15k,17k,100m,1g}.bin
+    rmdir -- "${db%/*}" "$app/bin" "$app" "$diag/testfiles" "$diag" "$cover_root" 2>/dev/null || true
     if (( !native_clash )) && [[ ! -L /var/www/subpage ]]; then
         rm -f -- /var/www/subpage/clash.yaml.tpl
         rmdir -- /var/www/subpage 2>/dev/null || true
@@ -2350,13 +2142,10 @@ uninstall_xui() {
     if grep -Fq 'location = /__clash_api {' "${src[shared]}"; then native_clash=0; fi
     require_absent "$ngx/snippets/adguard.conf"
     log 'Removing the managed installation and its database.'
-    read_cron "$stage/cron.before"
-    : >"$stage/cron.after"
-    append_renewal_jobs
-    awk 'NR==FNR {job[$0]=1; next} !($0 in job)' "$stage/cron.after" "$stage/cron.before" >"$stage/cron.keep"
-    cron_change=1
-    check_cron_unchanged
-    crontab "$stage/cron.keep"
+    prepare_cron
+    read_cron "$stage/cron.current"
+    cmp -s "$stage/cron.before" "$stage/cron.current" || die 'The crontab changed during preparation.'
+    crontab "$stage/cron.after"
     remove_sites
     if grep -Fxq '# 3x-ui-pro stream routing' "$ngx/nginx.conf"; then
         sed -e '/^# 3x-ui-pro stream routing$/d' \
@@ -2365,7 +2154,7 @@ uninstall_xui() {
         put_file "$stage/nginx.conf" "$ngx/nginx.conf" 644
     fi
     quiet 'Verify nginx.conf before restarting nginx.' nginx -t
-    systemctl restart nginx
+    restart_nginx
     remove_panel
     log 'Removed 3x-ui. Packages, certificates, backups and firewall rules were retained.'
 }
@@ -2382,18 +2171,10 @@ cleanup() {
             stage=
         fi
     elif [[ $rollback_scope != none ]]; then
-        log 'Installation failed. Restoring nginx and removing the incomplete installation.'
-        remove_sites
-        if [[ -s $stage/default && ! -L $ngx/sites-enabled/default ]]; then
-            ln -s "$(<"$stage/default")" "$ngx/sites-enabled/default"
-        fi
-        if ! put_file "$stage/nginx.original" "$ngx/nginx.conf" ||
-            ! nginx -t >"$stage/restore.log" 2>&1 || ! systemctl restart nginx; then
-            log "Check nginx manually. The original configuration is in $stage/nginx.original."
+        log 'Installation failed. Restoring the previous files and services.'
+        if ! restore_installation; then
+            log "Automatic recovery was incomplete. Check the services and review ${previous:-$stage}."
             stage=
-        fi
-        if [[ $rollback_scope == installation ]] && ! remove_panel; then
-            log 'Review the remaining panel files manually.'
         fi
         log 'Packages and issued certificates were retained.'
     fi
@@ -2407,29 +2188,55 @@ cleanup() {
     exit "$rc"
 }
 
-show_results() {
-    log "Installed and verified 3x-ui v$TARGET_VERSION on $domain."
-    log 'Native Clash is enabled. Create a client in the panel and import its subscription URL.'
+panel_details() {
+    local url="https://$domain/$panel_path/" blue='' reset=''
+    local line='────────────────────────────────────────────────────────────────────────────────'
     if [[ -t 1 ]]; then
-        cat "$stage/credentials"
+        if [[ ${TERM:-dumb} != dumb && -z ${NO_COLOR+x} ]]; then
+            blue=$'\033[1;34m' reset=$'\033[0m'
+        fi
+        # Show only status lines from the panel menu. A missing menu must not hide the login.
+        timeout 5 /usr/bin/x-ui <<<0 2>/dev/null | awk -v color="${blue:+1}" '
+            /^(Panel state|Start automatically|[Xx]ray state):/ {
+                if (!color) gsub(/\033\[[0-9;]*m/, "")
+                print
+            }' || true
+    fi
+    printf '%s%s\nX-UI Secure Panel: %s%s\n\n' "$blue" "$line" "$url" "$reset"
+    if (( keep_db )); then
+        printf 'Use your existing username and password.\n\n'
     else
-        put_file "$stage/credentials" "$credentials" 600
+        printf 'Username:  %s\n\nPassword:  %s\n\n' "$config_username" "$config_password"
+    fi
+    printf '%s%s\nNetwork Diagnostics (panel login required): %sdiag\n\n' "$blue" "$line" "$url"
+    printf '%s\nPlease save this screen!%s\n' "$line" "$reset"
+}
+
+show_results() {
+    log "Installed 3x-ui v$TARGET_VERSION on $domain."
+    if [[ -t 1 ]]; then
+        panel_details
+    elif (( keep_db )); then
+        log 'Your existing login, panel URL and subscription links were retained.'
+    else
         log "Save the login details from $credentials privately, then delete that file."
     fi
 }
 
 # Command dispatch
 prepare_run() {
+    local marker=/var/lib/3x-ui-pro-update.pending
     (( EUID == 0 )) || die 'Root privileges are required.'
     [[ ! -L /run/3x-ui-pro-update.lock ]] || die 'Unexpected symbolic link for the lock file.'
     exec 9>/run/3x-ui-pro-update.lock
-    flock -n 9 || die 'Another installation, upgrade or renewal is in progress.'
-    require_absent "$marker"
+    flock 9
     if (( sync_routes )); then
         # A route refresh never replaces the database or the Telegram stream.
-        require_absent "$clash_vault/current"
-    else
-        check_addon_state
+        require_absent "$marker" "$backup_root/3x-ui-pro-clash/current"
+    elif [[ $uninstall == y ]]; then
+        require_absent "$marker" "$backup_root"/3x-ui-pro-{tgproxy,clash,watchdog}/current
+    elif [[ -e $db && -e $marker ]]; then
+        log "WARNING: An earlier update left recovery state at $marker. Its backups will be retained."
     fi
 
     stage=$(mktemp -d -- /var/lib/3x-ui-pro-install.XXXXXXXX)
@@ -2441,62 +2248,71 @@ prepare_run() {
 }
 
 prepare_installation() {
-    step 1 'Checking the server and dependencies.'
-    require_absent /etc/x-ui "$app" /usr/bin/x-ui
-    read_domains
-    nginx_paths
-    check_fresh_host
-    ensure_space "$stage" 786432
-    ensure_space /usr/local 262144
-
-    # Package installation may create nginx sites or service units.
+    step 1 'Preparing the server and dependencies.'
+    detect_installation
+    choose_database
+    arch=$(release_arch)
+    prepare_web_services
     install_packages
-    check_fresh_host
 
-    step 2 "Checking DNS for $domain and $reality_domain."
-    check_dns
+    step 2 'Preparing the domains and panel settings.'
+    if (( keep_db )); then
+        existing_settings
+    else
+        read_domains
+        new_settings
+    fi
+    nginx_paths
+    diagnostics_location
 
-    step 3 'Preparing the 3x-ui release, Clash rules and diagnostics.'
+    step 3 'Preparing the 3x-ui release, nginx and diagnostics.'
     resolve_install_release
-    new_settings
     plan_release
     prepare_assets
-    managed_tcp_ports=(8443 "$ws_port" "$trojan_port")
+    if (( !keep_db )); then
+        write_panel_config "$stage/x-ui/bin/xray-linux-$arch"
+    fi
+    prepare_deploy_hook
+    prepare_logrotate
+    prepare_tuning
+    mkdir -p "$stage/nginx/sites" "$stage/nginx/streams"
+    render_nginx
+    plan_replacement
 }
 
 install_panel() {
-    rollback_scope=installation
     deploy_files
-    printf 'Panel: https://%s/%s/\nUsername: %s\nPassword: %s\nDiagnostics: https://%s/%s/diag/\n' \
-        "$domain" "$panel_path" "$config_username" "$config_password" "$domain" "$panel_path" >"$stage/credentials"
+    if (( !keep_db )); then
+        configure_xui_db
+        if [[ ! -t 1 ]]; then
+            panel_details >"$stage/credentials"
+            put_file "$stage/credentials" "$credentials" 600
+        fi
+    fi
     activate_installation
     rollback_scope=none firewall_pending=0
+    systemctl enable --now logrotate.timer || log 'WARNING: Could not enable logrotate.timer. Check the logrotate package.'
 }
 
 main() {
     parse_arguments "$@"
     prepare_run
 
-    if (( sync_routes )); then
-        sync_panel_routes
-        return
-    fi
-    if [[ $uninstall == y ]]; then
-        uninstall_xui
-        return
-    fi
+    if (( sync_routes )); then sync_panel_routes; return; fi
+    if [[ $uninstall == y ]]; then uninstall_xui; return; fi
 
     prepare_installation
-    step 4 'Configuring and checking the firewall.'
+    step 4 'Configuring the firewall.'
     configure_firewall
-    check_firewall
     step 5 'Preparing nginx and HTTPS certificates.'
+    prepare_replacement
     prepare_webroot
     issue_certificates
-    step 6 "Starting 3x-ui v$TARGET_VERSION and verifying the panel, subscriptions and diagnostics."
+    step 6 "Installing and starting 3x-ui v$TARGET_VERSION."
     install_panel
     show_results
-    tune_system
+    sysctl -p "$tuning" >"$stage/tuning.log" 2>&1 ||
+        log 'Some network tuning options are unavailable on this kernel. Review the sysctl drop-in.'
 }
 
 main "$@"
